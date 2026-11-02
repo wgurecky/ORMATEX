@@ -116,25 +116,25 @@ def _rad_3s(method="exprb2", phi_method="krylov"):
     assert np.mean(abs_diff / np.mean(u_true[:, 2])) < tol
 
 
-def test_rad_3s():
+@pytest.mark.parametrize(
+    "method, phi_method",
+    [
+        pytest.param("exprb3", "krylov"),
+        pytest.param("epi3", "krylovich"),
+        pytest.param("epi3", "krylov"),
+        pytest.param("exprb3", "pfd"),
+        pytest.param("exprb3_pfd", "pfd"),
+        pytest.param("epi3", "leja"),
+        pytest.param("exp3_dense", ""),
+        pytest.param("epi3_rs", "leja", marks=pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")),
+    ]
+)
+def test_rad_3s(method, phi_method):
     print(f"Running on {jax.devices()} using {jnp.zeros((2, 1)).dtype} by default.")
 
-    _rad_3s("exprb3", "krylov")
-    _rad_3s("epi3", "krylov")
-    _rad_3s("exprb3", "pfd")
-    _rad_3s("exprb3_pfd", "pfd")
-    _rad_3s("epi3", "leja")
-    _rad_3s("exp3_dense", "")
-    _rad_3s("exprb3", "krylov")
-    _rad_3s("epi3", "krylov")
-    _rad_3s("exprb3", "pfd")
-    _rad_3s("exprb3_pfd", "pfd")
-    _rad_3s("epi3", "leja")
-    _rad_3s("exp3_dense", "")
+    _rad_3s(method, phi_method)
 
-@pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")
-def test_rad_3s_rs():
-    print(f"Running on {jax.devices()} using {jnp.zeros((2, 1)).dtype} by default.")
+    timings = False
+    if timings:
+        _rad_3s(method, phi_method)
 
-    _rad_3s("epi3_rs", "leja")
-    _rad_3s("epi3_rs", "leja")

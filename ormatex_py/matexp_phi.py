@@ -196,20 +196,35 @@ def _validate_args_appl(z: jax.Array, b: jax.Array, k: int):
     return N, M, B
 
 
-@partial(jax.jit, static_argnums=(2,))
-def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int) -> jax.Array:
+@partial(jax.jit, static_argnums=(2, 3,))
+def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int, flip_extension=False) -> jax.Array:
     """
-    Computes phi_k(Z)B for dense Z and dense B, using an extension formula
+    Computes phi_k(Z)b for dense Z and vector b, using an extension formula
     """
     N, M, B = _validate_args_appl(z, b, k)
+    # this works only for a single rhs right now
+    assert M == 1
 
     if k > 0:
-        z_ext = jnp.block([ [z, B, jnp.zeros((N, (k-1)*M))],
-                            [jnp.zeros(((k-1)*M, N+M)), jnp.eye((k-1)*M)],
-                            [jnp.zeros((M, N+k*M))] ])
-        # phi_k_ext = jax.scipy.linalg.expm(z_ext, max_squarings=20)
-        phi_k_ext = f_phi_k_sq(z_ext, k=0)
-        phi_kb = phi_k_ext[:N,-M:].reshape(b.shape)
+        if not flip_extension:
+            z_ext = jnp.block(
+                [
+                    [z, B,              jnp.zeros((N, (k-1)))],
+                    [jnp.zeros((k, N)), jnp.eye(k, k=1)],
+                ]
+            )
+            # phi_k_ext = jax.scipy.linalg.expm(z_ext, max_squarings=20)
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            phi_kb = phi_k_ext[:N,-1:].reshape(b.shape)
+        else:
+            z_ext = jnp.block(
+                [
+                    [jnp.eye(k, k=-1),         jnp.zeros((k, N))],
+                    [jnp.zeros((N, (k-1))), B, z],
+                ]
+            )
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            phi_kb = phi_k_ext[-N:, 0].reshape(b.shape)
     else:
         phi_kb = jax.scipy.linalg.expm(z) @ b
 

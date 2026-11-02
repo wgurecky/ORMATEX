@@ -16,7 +16,12 @@ from functools import partial
 
 from ormatex_py.ode_sys import LinOp
 
-from ormatex_py.matexp_krylov import phi_linop, kiops_fixedsteps
+from ormatex_py.matexp_krylov import (
+    phi_linop,
+    kiops_fixedsteps,
+    unrolled_krylovich,
+)
+
 from ormatex_py.matexp_phi import (
     f_phi_k_sq_all,
     PhiEvaluator_PFD_Dense,
@@ -88,6 +93,7 @@ class PhiEvaluator():
 
     _valid_methods = {
         "krylov",
+        "krylovich",
         "leja",
         "pfd",
         "pfd_rs",
@@ -118,6 +124,8 @@ class PhiEvaluator():
 
         if self.method == "krylov":
             self.Phi = PhiEvaluatorKrylov(sys_lop, phi_plan=phi_plan, **self.init_kwargs)
+        elif self.method == "krylovich":
+            self.Phi = PhiEvaluatorKrylovich(sys_lop, phi_plan=phi_plan, **self.init_kwargs)
         elif self.method == "leja":
             self.Phi = PhiEvaluatorLeja(sys_lop, phi_plan=phi_plan, **self.init_kwargs)
         elif self.method == "pfd":
@@ -229,6 +237,40 @@ class PhiEvaluatorKrylov(PhiEvaluatorModule):
                     self.max_krylov_dim,
                     self.iom
                 )
+        return result
+
+
+class PhiEvaluatorKrylovich(PhiEvaluatorModule):
+    max_krylov_dim: int
+    iom: int
+
+    def __init__(self, sys_lop, phi_plan=None, **kwargs):
+
+        super().__init__(sys_lop, phi_plan)
+
+        # maximum krylov subspace dimension
+        self.max_krylov_dim = kwargs.get("max_krylov_dim", 100)
+        # incomplete orthogonalization depth for mgs
+        self.iom = kwargs.get("iom", 100)
+
+    def eval_phi(self, k, cdt, b):
+        return self.eval_phis((k,), cdt, (b,))
+
+    def eval_phis(self, ks, cdt, bs):
+        maxk = max(ks)
+        rhs_list = [None] * (maxk + 1)
+        for it, k in enumerate(ks):
+            rhs_list[k] = (
+                bs[it] if rhs_list[k] is None else
+                rhs_list[k] + bs[it]
+            )
+        result = unrolled_krylovich(
+            self.sys_lop,
+            cdt,
+            rhs_list,
+            max_krylov_dim=self.max_krylov_dim,
+            iom=self.iom
+        )
         return result
 
 
