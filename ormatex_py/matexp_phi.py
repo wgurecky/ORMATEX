@@ -232,7 +232,7 @@ def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int, flip_extension=False) -> ja
 
 
 class PhiEvaluator_PFD_Dense(eqx.Module):
-    """
+    r"""
     Computes linear combinations of phi-function-vector products of the form
 
     .. math::
@@ -308,6 +308,7 @@ def get_pfd_coeffs(method: str):
     return jnp.asarray(ps), jnp.asarray(cs), c0
 
 
+# obsolete methods:
 @jax.jit
 def f_phi_ks_pfd(z: jax.Array, bs: jax.Array, ks: jax.Array, pfd_coeffs: tuple) -> jax.Array:
     """

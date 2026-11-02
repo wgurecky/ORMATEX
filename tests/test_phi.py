@@ -18,7 +18,7 @@ from ormatex_py.matexp_phi import (
     f_phi_k_ext,
     f_phi_k_appl,
     f_phi_k_sq,
-    f_phi_k_pfd,
+    PhiEvaluator_PFD_Dense,
 )
 
 jax.config.update("jax_enable_x64", True)
@@ -166,7 +166,6 @@ def test_phi_k_appl():
             jax_phi_k_b = f_phi_k_appl(test_a, test_b, k=k)
             assert jnp.allclose(jax_phi_k @ test_b, jax_phi_k_b)
 
-
 def test_phi_k_appl_pfd():
     """
     Test partial fraction decomposition calc of phi_k(A)b products
@@ -179,12 +178,14 @@ def test_phi_k_appl_pfd():
     # low order methods are excluded due to accuracy limits (which is to be expected)
     print(f"test PFD methods for: {pfd_methods}")
     close = {}
+    d_z = jnp.diag(ref_z)
+    b = jnp.ones((ref_phi.shape[1],))
     for pfd_method in pfd_methods:
+        pfd_eval = PhiEvaluator_PFD_Dense(d_z, pfd_method)
         for k in range(ref_phi.shape[0]):
             # test a diagonal matrix with reference values
-            d_z = jnp.diag(ref_z)
-            b = jnp.ones((ref_phi.shape[1],))
-            phi_k_b = f_phi_k_pfd(d_z, b, k=k, method=pfd_method)
+            phi_k_b = pfd_eval.apply(b, ks=jnp.asarray(k))
+            # phi_k_b = f_phi_k_pfd(d_z, b, k=k, method=pfd_method)
             close[(pfd_method, k)] = bool(jnp.allclose(phi_k_b, ref_phi[k,:]))
 
             if not close[(pfd_method, k)]:
