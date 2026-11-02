@@ -47,12 +47,12 @@ from ormatex_py.matexp_leja import gen_leja_fast, gen_leja_conjugate, build_a_ti
 class ExpRBIntegrator(IntegrateSys):
 
     _deprecated_methods = {
-        "exprb2_dense": "dense",
-        "exprb2_pfd": "pfd",
-        # "exprb3_pfd": "pfd", # TODO: add this and remove dedicated exprb3_pfd once not needed
-        "exp_pfd": "pfd",
-        "exprb2_pfd_rs": "pfd_rs",
-        "exp_pfd_rs": "pdf_rs",
+        "exprb2_dense": lambda: "dense",
+        "exprb2_pfd": lambda: "pfd",
+        # "exprb3_pfd": lambda: "pfd", # TODO: add this and remove dedicated exprb3_pfd once not needed
+        "exp_pfd": lambda: "pfd",
+        "exprb2_pfd_rs": lambda: "pfd_rs",
+        "exp_pfd_rs": lambda: "pdf_rs",
     }
 
     # initialize valid methods with deprecated versions
@@ -68,7 +68,7 @@ class ExpRBIntegrator(IntegrateSys):
         # handle deprecated methods
         if self.method in self._deprecated_methods.keys():
             replacement_method = self.method.split("_", maxsplit=1)[0]
-            self.phi_method = self._deprecated_methods[self.method]
+            self.phi_method = self._deprecated_methods[self.method]()
             warnings.warn(f"'{self.method}' is deprecated, please use "
                           f"'{replacement_method}' with phi_method='{self.phi_method}'.")
             if phi_method is not None:
@@ -95,6 +95,7 @@ class ExpRBIntegrator(IntegrateSys):
     def reset_ic(self, t0: float, y0: jax.Array):
         super().reset_ic(t0, y0)
 
+    @staticmethod
     @jax.jit(static_argnums=(4,))
     def _init_step(t: float, yt: jax.Array, sys, frhs_kwargs: dict, tol_fdt: float):
         """
@@ -113,6 +114,7 @@ class ExpRBIntegrator(IntegrateSys):
 
         return sys_jac_lop, fyt, fytt
 
+    @staticmethod
     @jax.jit
     def _remf(tr: float, yr: jax.Array,
               t: float, yt: jax.Array,
@@ -441,7 +443,7 @@ class ExpRBIntegrator(IntegrateSys):
 class ExpLejaIntegrator(IntegrateSys):
 
     # new class list of valid methods
-    _valid_methods = {}
+    _valid_methods: dict[str, Callable] = {}
 
     def __init__(self, sys: OdeSys, t0: float, y0: jax.Array, method="epi2_leja", **kwargs):
         # Exponential integration method
@@ -628,7 +630,7 @@ class ExpLejaIntegrator(IntegrateSys):
 class ExpSplitIntegrator(IntegrateSys):
 
     # new class list of valid methods
-    _valid_methods = {}
+    _valid_methods: dict[str, Callable] = {}
 
     def __init__(self, sys: OdeSplitSys, t0: float, y0: jax.Array, method="exp3", **kwargs):
         self.method = method
@@ -641,14 +643,14 @@ class ExpSplitIntegrator(IntegrateSys):
         self.iom = kwargs.get("iom", 200)
 
         # TODO: used to check if dense phiL matrices need updating
-        self._cached_dt = None
+        self._cached_dt: float | None = None
 
     def reset_ic(self, t0: float, y0: jax.Array):
         super().reset_ic(t0, y0)
         self._cached_dt = None
 
     def _remf(self, tr: float, yr: jax.Array,
-              frhs_yt: jax.Array, sys_lop: LinOp):
+              frhs_yt: jax.Array, sys_lop: LinOp, v=0.0):
         """
         Computes remainder R(yr) = frhs(yr) - frhs(yt) - L*(yr-yt)
         """
@@ -764,6 +766,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
         return self._cached_phiLs
 
+    @staticmethod
     @jax.jit
     def _step_exp1_jit(t, yt, dt, sys, phiLs):
         print("jit-compiling exp1_dense kernel")
@@ -790,6 +793,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
         return StepResult(t+dt, dt, y_new, y_err)
 
+    @staticmethod
     @partial(jax.jit, static_argnames=('c2', ))
     def _step_exp2_jit(t, yt, dt, sys, sys_lop, phiLs, c2):
         print("jit-compiling exp2_dense kernel")
@@ -826,6 +830,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
         return StepResult(t+dt, dt, y_new, y_err)
 
+    @staticmethod
     @partial(jax.jit, static_argnames=('c2', 'c3'))
     def _step_exp3_jit(t, yt, dt, sys, sys_lop, phiLs, c2, c3):
         print("jit-compiling exp3_dense kernel")

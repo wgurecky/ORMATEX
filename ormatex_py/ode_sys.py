@@ -548,9 +548,10 @@ class IntegrateSys(metaclass=ABCMeta):
     """
 
     # list of valid methods
-    _valid_methods = {}
+    _valid_methods: dict[str, Callable] = {}
 
     # decorator to annotate new valid methods
+    @staticmethod
     def register_method(names: Iterable[str], order: int, default_phi: Optional[str] = None):
         def method_decorator(func):
             func._is_valid_method = True
@@ -561,6 +562,7 @@ class IntegrateSys(metaclass=ABCMeta):
         return method_decorator
 
     # class decorator to build _valid_methods
+    @staticmethod
     def populate_valid_methods(cls):
         def is_valid_method(member):
             return hasattr(member, "_is_valid_method")
