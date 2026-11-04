@@ -1,7 +1,21 @@
+##############################################################################
+# Copyright© 2026 UT-Battelle, LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+##############################################################################
 """
-Exponential time integration methods
+Matrix phi-function evaluation strategies.
 """
-
 from __future__ import annotations
 
 import jax
@@ -44,7 +58,7 @@ except ImportError:
 
 class PhiPlan(eqx.Module):
     r"""
-    Provides a plan of
+    Provides a plan of:
 
     - timestep size dt (converted to a jax.Array)
     - local timestep sizes cdt = c*dt (converted to a jax.Array,
@@ -54,6 +68,7 @@ class PhiPlan(eqx.Module):
     to PhiEvaluatorModule at init time.
     """
     dt: jax.Array = eqx.field(converter=jnp.asarray)
+    # TODO: adjust that to take cs (not multiplied by dt), and allow multiple cs per step.
     cdts: jax.Array = eqx.field(converter=jnp.asarray)
     ks: tuple[tuple[int]] = eqx.field(static=True)
 
@@ -442,7 +457,7 @@ class PhiEvaluatorDense(PhiEvaluatorModule):
 
 class PhiEvaluatorPFDRS(PhiEvaluatorModule):
     phikv_dense_rs: eqx.Module
-    J: np.array
+    J: np.ndarray
 
     def __init__(self, sys_lop, phi_plan=None, **kwargs):
 
