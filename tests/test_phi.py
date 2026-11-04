@@ -16,8 +16,9 @@ from ormatex_py.matexp_krylov import (
 from ormatex_py.matexp_phi import (
     f_phi_k,
     f_phi_k_ext,
-    f_phi_k_appl,
     f_phi_k_sq,
+    f_phi_k_appl,
+    f_phis_appl,
     PhiEvaluator_PFD_Dense,
 )
 
@@ -132,7 +133,7 @@ def test_phi_k_all():
     """
     test routines that compute phi_k(A) for all k < k_max
     """
-    k_max = ref_phi.shape[0]-1
+    k_max = ref_phi.shape[0] - 1
     d_z = jnp.diag(ref_z)
     jax_phi_ks = f_phi_k_ext(d_z, k=k_max, return_all=True)
     diags = lambda z: jnp.einsum("kii -> ki", z)
@@ -142,15 +143,22 @@ def test_phi_k_all():
     assert jnp.allclose(diags(jax_phi_ks), ref_phi)
 
 
-def test_phi_k_appl():
+@pytest.mark.parametrize(
+    "phik_appl_args",
+    [
+        {"flip_extension": True},
+        {"flip_extension": False},
+    ]
+)
+def test_phi_k_appl(phik_appl_args):
     """
-    Computes phi_k(A)B with k >= 0
+    Computes phi_k(A)b with k >= 0
     """
     for k in range(ref_phi.shape[0]):
         # test a diagonal matrix with reference values
         d_z = jnp.diag(ref_z)
         b = jnp.ones((ref_phi.shape[1],))
-        jax_phi_k_b = f_phi_k_appl(d_z, b, k=k)
+        jax_phi_k_b = f_phi_k_appl(d_z, b, k=k, **phik_appl_args)
         assert jnp.allclose(jax_phi_k_b, ref_phi[k,:])
 
         np.random.seed(42)
@@ -162,9 +170,43 @@ def test_phi_k_appl():
             test_b = jnp.asarray(np_test_b, dtype=jnp.float64)
 
             # test against different impl.
-            jax_phi_k = f_phi_k(test_a, k=k)
-            jax_phi_k_b = f_phi_k_appl(test_a, test_b, k=k)
+            jax_phi_k = f_phi_k_sq(test_a, k=k)
+            jax_phi_k_b = f_phi_k_appl(test_a, test_b, k=k, **phik_appl_args)
             assert jnp.allclose(jax_phi_k @ test_b, jax_phi_k_b)
+
+
+@pytest.mark.parametrize(
+    "phik_appl_args",
+    [
+        {"flip_extension": True},
+        {"flip_extension": False},
+    ]
+)
+def test_phi_k_appl_all(phik_appl_args):
+    """
+    Computes phi_k(A)b with k >= 0
+    """
+    # test a diagonal matrix with reference values
+    k_max = ref_phi.shape[0] - 1
+    d_z = jnp.diag(ref_z)
+    b = jnp.ones((ref_phi.shape[1],))
+    jax_phi_k_b = f_phi_k_appl(d_z, b, k=k_max, return_all=True, **phik_appl_args)
+    assert jnp.allclose(jax_phi_k_b, ref_phi.T)
+
+    np.random.seed(42)
+    for it in range(3):
+        dim = 5*(it+1)
+        np_test_a = np.random.randn(dim, dim)
+        np_test_b = np.random.randn(dim, 1)
+        test_a = jnp.asarray(np_test_a, dtype=jnp.float64)
+        test_b = jnp.asarray(np_test_b, dtype=jnp.float64)
+
+        # test against different impl.
+        jax_phi_ks = f_phi_k_sq(test_a, k=k_max, return_all=True)
+        ref_phi_k_b = jnp.concatenate([phi_k @ test_b for phi_k in jax_phi_ks], axis=1)
+        jax_phi_k_b = f_phi_k_appl(test_a, test_b, k=k_max, return_all=True, **phik_appl_args)
+        assert jnp.allclose(ref_phi_k_b, jax_phi_k_b)
+
 
 def test_phi_k_appl_pfd():
     """
@@ -193,6 +235,7 @@ def test_phi_k_appl_pfd():
 
     assert all(close.values())
 
+
 def test_phi_linop_0():
     """
     Computes phi_0(A*dt)*b
@@ -218,8 +261,8 @@ def test_phi_linop_0():
         # do not use iom in this test
         jax_phi_0_b = phi_linop(
                 test_a_lo, 1.0, b, k=0, max_krylov_dim=dim, iom=100)
-
-        assert jnp.allclose(np_phi_0 @ b, jax_phi_0_b)
+        ref_phi_0_b = np_phi_0 @ b
+        assert jnp.allclose(ref_phi_0_b, jax_phi_0_b)
 
 
 def test_phi_linop_1():
@@ -241,6 +284,8 @@ def test_phi_linop_1():
     [
         kiops_fixedsteps,
         unrolled_krylovich,
+        lambda a_lo, tau, B, max_krylov_dim, iom: f_phis_appl(a_lo.a, jnp.array(B).T),
+        lambda a_lo, tau, B, max_krylov_dim, iom: f_phis_appl(a_lo.a, jnp.array(B).T, flip_extension=True),
     ]
 )
 def test_phis_linop(phis_algorithm):
@@ -262,7 +307,8 @@ def test_phis_linop(phis_algorithm):
         max_krylov_dim=ref_z.shape[0] + ref_phi.shape[0],
         iom=100,
     )
-    assert jnp.allclose(jax_phi_B, (coeffs.T @ ref_phi).flatten())
+    ref_phi_B = (coeffs.T @ ref_phi).flatten()
+    assert jnp.allclose(jax_phi_B, ref_phi_B)
 
 
 def test_phi_kiops_fixedstep():

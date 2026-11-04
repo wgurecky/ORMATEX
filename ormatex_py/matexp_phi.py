@@ -196,26 +196,77 @@ def _validate_args_appl(z: jax.Array, b: jax.Array, k: int):
     return N, M, B
 
 
-@partial(jax.jit, static_argnums=(2, 3,))
-def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int, flip_extension=False) -> jax.Array:
+@partial(jax.jit, static_argnums=(2,))
+def f_phis_appl(z: jax.Array, b: jax.Array, flip_extension=False) -> jax.Array:
     """
-    Computes phi_k(Z)b for dense Z and vector b, using an extension formula
+    Computes \sum_{k=0}^K phi_k(Z)b_k for dense Z and vector [b_k] = b, using an extension formula
+
+    Parameters:
+    width (float): The width of the rectangle.
+    height (float): The height of the rectangle.
+    """
+    N, M, B = _validate_args_appl(z, b, 0)
+    K = M - 1 # the highest k-order is the number of vectors minus one
+
+    if K > 0:
+        if not flip_extension:
+            z_ext = jnp.block(
+                [
+                    [z,                 B[:, K:0:-1]],
+                    [jnp.zeros((K, N)), jnp.eye(K, k=1)],
+                ]
+            )
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            phi_kb = phi_k_ext[:N, -1] + phi_k_ext[:N, :N] @ B[:, 0]
+        else:
+            z_ext = jnp.block(
+                [
+                    [jnp.eye(K, k=-1), jnp.zeros((K, N))],
+                    [B[:, 1:],         z],
+                ]
+            )
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            phi_kb = phi_k_ext[-N:, 0] + phi_k_ext[-N:, -N:] @ B[:, 0]
+    else:
+        phi_kb = (jax.scipy.linalg.expm(z) @ B).reshape(b.shape)
+
+    return phi_kb
+
+
+@partial(jax.jit, static_argnums=(2, 3, 4,))
+def f_phi_k_appl(
+        z: jax.Array,
+        b: jax.Array,
+        k: int,
+        flip_extension=False,
+        return_all=False,
+) -> jax.Array:
+    """
+    Computes phi_k(Z)b for dense Z and vector b, using an extension formula.
+
+    Parameters:
+    flip_extension (bool): uses a flipped extension formula, should not affect the result
+    return_all (bool): returns all phi_{k'}(Z)b for k' <= k
     """
     N, M, B = _validate_args_appl(z, b, k)
-    # this works only for a single rhs right now
+    # this works only for a single rhs
     assert M == 1
 
     if k > 0:
         if not flip_extension:
             z_ext = jnp.block(
                 [
-                    [z, B,              jnp.zeros((N, (k-1)))],
+                    [z,                 B, jnp.zeros((N, (k-1)))],
                     [jnp.zeros((k, N)), jnp.eye(k, k=1)],
                 ]
             )
             # phi_k_ext = jax.scipy.linalg.expm(z_ext, max_squarings=20)
             phi_k_ext = f_phi_k_sq(z_ext, k=0)
-            phi_kb = phi_k_ext[:N,-1:].reshape(b.shape)
+            if not return_all:
+                phi_kb = phi_k_ext[:N, -1:].reshape(b.shape)
+            else:
+                exp_z_b = phi_k_ext[:N, :N] @ B
+                phi_kb = jnp.concatenate((exp_z_b, phi_k_ext[:N, -k:]), axis=1)
         else:
             z_ext = jnp.block(
                 [
@@ -224,7 +275,11 @@ def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int, flip_extension=False) -> ja
                 ]
             )
             phi_k_ext = f_phi_k_sq(z_ext, k=0)
-            phi_kb = phi_k_ext[-N:, 0].reshape(b.shape)
+            if not return_all:
+                phi_kb = phi_k_ext[-N:, 0].reshape(b.shape)
+            else:
+                exp_z_b = phi_k_ext[-N:, -N:] @ B
+                phi_kb = jnp.concatenate((exp_z_b, phi_k_ext[-N:, k-1::-1]), axis=1)
     else:
         phi_kb = jax.scipy.linalg.expm(z) @ b
 
