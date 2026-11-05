@@ -10,7 +10,7 @@
 //!
 //! For small dense matrices these are evaluated directly. For large and sparse
 //! (or matrix-free) operators $A$, Krylov subspace and Leja polynomial methods
-//! evaluate the vector products $\varphi_k(t A) v$ using only matrix-vector
+//! evaluate the vector products $\varphi_k(\Delta t A) v$ using only matrix-vector
 //! products with $A$.
 //!
 //! On top of these kernels the crate provides exponential time integrators for
