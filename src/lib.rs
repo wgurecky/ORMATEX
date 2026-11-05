@@ -2,8 +2,8 @@
 //!
 //! **O**ak **R**idge **MAT**rix **EX**ponential tools.
 //!
-//! ORMATEX computes the matrix exponential $\exp(A t)$, its action on a vector
-//! $\exp(A t) v_0$, and the related $\varphi_k$-functions
+//! ORMATEX computes the matrix exponential $\exp(\Delta t A)$, its action on a vector
+//! $\exp(\Delta t A) v_0$, and the related $\varphi_k$-functions
 //!
 //! $$ \varphi_0(z) = e^z, \qquad
 //!    \varphi_{k+1}(z) = \frac{\varphi_k(z) - 1/k!}{z}. $$
@@ -57,7 +57,7 @@
 //!
 //! ## Example: dense matrix exponential
 //!
-//! Compute $\exp(A t)$ for a small dense matrix with the Pade evaluator.
+//! Compute $\exp(\Delta t A)$ for a small dense matrix with the Pade evaluator.
 //!
 //! ```
 //! use ormatex::matexp_pade;

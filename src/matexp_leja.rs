@@ -16,8 +16,8 @@
 //! Leja polynomial approximation of the matrix exponential and phi-functions.
 //!
 //! This module provides Leja point interpolation methods for computing the
-//! action of the matrix exponential $\exp(A t) b$ and of the phi-functions
-//! $\varphi_k(A t) b$ on a vector, for any faer `LinOp`. The polynomial
+//! action of the matrix exponential $\exp(\Delta t A) b$ and of the phi-functions
+//! $\varphi_k(\Delta t A) b$ on a vector, for any faer `LinOp`. The polynomial
 //! interpolant is expressed in Newton form on a sequence of Leja points
 //! $z_0, z_1, \ldots$ (a sequence in which each new point maximizes the product
 //! of distances to the previous points). The points are shifted and scaled to
@@ -32,7 +32,7 @@
 //!   circle (conjugate pair) Leja sequences.
 //! * [`dd_taylor`], [`dd_phi`] - divided differences of the phi-functions on a
 //!   Leja sequence.
-//! * Leja evaluators of $\varphi_k(A t) b$ implementing
+//! * Leja evaluators of $\varphi_k(\Delta t A) b$ implementing
 //!   [`LinOpPhikvEvaluator`], which use spectrum estimates (for example from
 //!   Arnoldi iteration) adapted by the ellipse adapters in this module.
 //!

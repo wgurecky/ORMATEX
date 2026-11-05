@@ -15,7 +15,7 @@
  */
 //! Krylov subspace matrix exponential and phi-function methods for linear operators.
 //!
-//! [`KrylovExpm`] approximates phi-function vector products $\varphi_k(A \thinspace dt) v$
+//! [`KrylovExpm`] approximates phi-function vector products $\varphi_k(A \thinspace \Delta t) v$
 //! for a matrix-free linear operator $A$ by projecting onto the Krylov subspace
 //! $\mathcal K_m(A, v) = \mathrm{span}\lbrace v, Av, \ldots, A^{m-1}v\rbrace $ with an
 //! Arnoldi iteration. With the Arnoldi relation $A Q_m = Q_{m+1} \bar H_m$,
