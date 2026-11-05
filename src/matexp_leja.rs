@@ -1667,23 +1667,25 @@ impl LejaPhiEval {
     /// polynomial approximation with optional substepping.
     ///
     /// The linear combination is evaluated as the first $n$ rows of
-    /// $\exp(h \tilde{A}) \tilde{v}$, where $\tilde{A}$ is the extended
+    /// $\exp(\tau \tilde{A}) \tilde{v}$, where $\tilde{A}$ is the extended
     /// linear operator and $\tilde{v}$ the extended vector built from `vb`
-    /// (see [`DynRefExtendedLinOp`]). For operator scale $t$ and orders $k_j$,
-    /// the result is $\sum_j h^{k_j} \varphi_{k_j}(h t A) v_j$.
+    /// (see [`DynRefExtendedLinOp`]). For operator scale $\tau$ and orders $k_j$,
+    /// the result is $\sum_j h^{k_j} \varphi_{k_j}(\tau \Delta t A) v_j$.
     /// When `max_substeps > 0`, the
     /// exponential is evaluated in `max_substeps` equal substeps, each with
     /// the spectrum shift and scale reduced by the substep size.
     ///
+    /// TODO: support multiple taus, to compute multiple output vectors:
+    /// $[\varphi_k(\tau_0 \Delta t A), ... \varphi_k(\tau_s \Delta t A)]$
+    /// in a single call. Useful for high order multi-stage exponential integrators
+    /// where the same phi functions can be called with a different scaling
+    /// factor on the phi function argument in each stage.
+    ///
     /// # Arguments
     ///
-    /// * `ext_a_lo` - the extended linear operator built from A
-    /// * `h` - the stepsize, typically h=1.0 if linop A has dt pre-multiplied into it.
-    ///         TODO: support multiple hs, for to compute multiple output vectors:
-    ///         $[\varphi_k(h_0 \delta t A), ... \varphi_k(h_s \delta t A)]$ in a _single_ call.
-    ///         Useful for high order multi-stage exponential integrators where the same phi functions
-    ///         can be called with a different scaling factor on the phi function argument.
-    /// * `vb` - slice of vectors used to build `ext_a_lo`, in the same order
+    /// * `ext_a_dt` - the extended linear operator $\tilde{A}$
+    /// * `tau` - the stepsize, typically tau=1.0 if linop `ext_a_dt` has dt pre-multiplied into it.
+    /// * `vb` - slice of vectors used to build `ext_a_dt`, in the same order
     ///
     /// # Returns
     ///
@@ -1691,13 +1693,12 @@ impl LejaPhiEval {
     /// phi-function-vector products.
     pub fn leja_expmv_substep(
         &self,
-        ext_a_lo: &DynRefExtendedLinOp,
-        h: f64,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
         vb: &[MatRef<'_, f64>],
     ) -> Mat<f64> {
-        // remark: ext_a_lo may contain a scaling by dt, so ext_a_lo = dt*A
         // setup the extended rhs vector
-        let (mut w_t, n) = ext_a_lo.get_v(vb);
+        let (mut w_t, n) = ext_a_dt.get_v(vb);
 
         // allocate storage for result
         let mut w: Mat<f64> = faer::Mat::zeros(w_t.nrows(), w_t.ncols());
@@ -1715,8 +1716,8 @@ impl LejaPhiEval {
             // no substep
             let (_conv, _iters) = self.complex_conj_leja_expmv(
                 w.as_mut(),
-                ext_a_lo,
-                h,
+                ext_a_dt,
+                tau,
                 w_t.as_ref(),
                 shift,
                 scale,
@@ -1728,13 +1729,14 @@ impl LejaPhiEval {
                 _conv, _iters, shift, scale
             );
         } else {
-            // Substep the solution y_n+1 = exp(tau * h * A)*y_n
-            // where tau is the substep size
-            let tau = 1.0 / self.max_substeps as f64;
-            let h_tau = h * tau;
-            let shift_tau = shift * tau;
-            let scale_tau = scale * tau;
-            // use the leja points scaled down by tau to evaluate the divided differences
+            // Substep the solution y_n+1 = exp(tau_sub * dt * A)*y_n
+            // where tau_sub is the substep size
+            let sub_frac = 1.0 / self.max_substeps as f64;
+            let tau_sub = tau * sub_frac;
+            let shift_tau = shift * sub_frac;
+            let scale_tau = scale * sub_frac;
+            // use the leja points scaled down by tau to evaluate the
+            // divided differences
             // for the smaller spectrum of tau*h*A  compared to the full step h*A
             let coeffs = self.leja_poly_coeffs(&lp, shift_tau, scale_tau, 1.0);
             for i in 0..self.max_substeps {
@@ -1742,8 +1744,8 @@ impl LejaPhiEval {
 
                 let (_conv, _iters) = self.complex_conj_leja_expmv(
                     w.as_mut(),
-                    ext_a_lo,
-                    h_tau,
+                    ext_a_dt,
+                    tau_sub,
                     w_t.as_ref(),
                     shift_tau,
                     scale_tau,
@@ -1861,15 +1863,14 @@ impl LejaPhiEval {
 impl LinOpPhikvEvaluator for LejaPhiEval {
     fn apply_phi_k_v(
         &mut self,
-        ext_a_lo: &DynRefExtendedLinOp,
-        dt: f64,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
         vb: &[MatRef<'_, f64>],
         ks: &[usize],
         _par: faer::Par,
     ) -> Mat<f64> {
-        ext_a_lo.assert_orders(ks);
+        ext_a_dt.assert_orders(ks);
         let clock = std::time::Instant::now();
-        // remark: ext_a_lo may contain a scaling by dt, so ext_a_lo = dt*A
         let reuse = self.krylov_reuse;
         let prefix = if !self.prepared_reuse {
             self.krylov_reuse = false;
@@ -1877,7 +1878,7 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         } else {
             None
         };
-        let res = self.leja_expmv_substep(ext_a_lo, dt, vb);
+        let res = self.leja_expmv_substep(ext_a_dt, tau, vb);
         self.krylov_reuse = reuse;
         if prefix.is_some() {
             self.tay_prefix = prefix;
@@ -1886,12 +1887,10 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         res
     }
 
-    /// Evaluates a single product without reusing a prepared extended operator.
-    /// Use `apply_phi_k_v` with that operator to reuse its Krylov data.
     fn apply_phi_k(
         &mut self,
-        a_lo: &dyn LinOp<f64>,
-        dt: f64,
+        a_dt: &dyn LinOp<f64>,
+        tau: f64,
         v: MatRef<f64>,
         k: usize,
         _par: faer::Par,
@@ -1899,13 +1898,12 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         let clock = std::time::Instant::now();
         let vbk = [v];
         let ks = [k];
-        // remark: ext_a_lo contains a scaling by dt, so ext_a_lo = dt*A
-        let ext_a_lo = DynRefExtendedLinOp::new(dt, a_lo, &vbk, &ks);
-        // compute phi_k(a_lo)*v
+        let ext_a_dt = DynRefExtendedLinOp::new(1.0, a_dt, &vbk, &ks);
+        // compute phi_k(a_dt)*v
         let reuse = self.krylov_reuse;
         let prefix = self.tay_prefix.take();
         self.krylov_reuse = false;
-        let res = self.leja_expmv_substep(&ext_a_lo, 1.0, &vbk);
+        let res = self.leja_expmv_substep(&ext_a_dt, tau, &vbk);
         self.krylov_reuse = reuse;
         self.tay_prefix = prefix;
         println!("phi_k apply time (s): {}", clock.elapsed().as_secs_f64());
@@ -1920,22 +1918,22 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
     /// nil-potent block of the extended linear operator.
     ///
     /// Computes $p = \max_j k_j$ Taylor-block iterates
-    /// $w_j = A_{ext}^j \tilde{v}$ ($j = 1, \ldots, p$), where `ext_a_lo` is
-    /// $A_{ext}$. Uses the upper block of $w_p$ as the Arnoldi starting vector
+    /// $w_j = \tilde{A}_^j \tilde{v}$ ($j = 1, \ldots, p$), where `ext_a_dt` is
+    /// $\tilde{A}$. Uses the upper block of $w_p$ as the Arnoldi starting vector
     /// (correct per BAMPHI section 3), and cache the iterates for
     /// zero-duplication reuse in the subsequent `apply_phi_k_v` call.
     ///
     /// # Arguments
     ///
-    /// * `ext_a_lo` - extended operator built using `vb` and `ks`
-    /// * `dt` - scale applied to the inner operator for spectrum estimation
+    /// * `ext_a_dt` - extended operator built using `vb` and `ks`
+    /// * `tau` - additional scale applied to the entire extended operator
     /// * `vb` - slice of vectors used to build the extended operator
     /// * `ks` - slice of phi-function orders, one per vector in `vb`
     /// * `_par` - unused; operator applications use global parallelism
     fn apply_prepare(
         &mut self,
-        ext_a_lo: &DynRefExtendedLinOp,
-        dt: f64,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
         vb: &[MatRef<'_, f64>],
         ks: &[usize],
         _par: faer::Par,
@@ -1943,26 +1941,26 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         let clock = std::time::Instant::now();
         println!("=== Updating Spectrum Parameters ===");
 
-        ext_a_lo.assert_orders(ks);
+        ext_a_dt.assert_orders(ks);
+        let a_dt = ext_a_dt.inner_scaled_lop();
         let p_eff = *ks.iter().max().expect("at least one order is required");
-        let a_lo = ext_a_lo.inner_lop();
-        let (mut w, _) = ext_a_lo.get_v(vb);
+        let (mut w, _) = ext_a_dt.get_v(vb);
         let par = faer::get_global_parallelism();
-        let mut mem = MemBuffer::new(ext_a_lo.apply_scratch(1, par));
+        let mut mem = MemBuffer::new(ext_a_dt.apply_scratch(1, par));
         let mut tay_vecs = Vec::with_capacity(p_eff);
         for _ in 0..p_eff {
-            let mut out = faer::Mat::zeros(ext_a_lo.nrows(), 1);
-            ext_a_lo.apply(out.as_mut(), w.as_ref(), par, MemStack::new(&mut mem));
+            let mut out = faer::Mat::zeros(ext_a_dt.nrows(), 1);
+            ext_a_dt.apply(out.as_mut(), w.as_ref(), par, MemStack::new(&mut mem));
             w = out;
             tay_vecs.push(w.clone());
         }
-        let mut v0 = w.get(0..a_lo.nrows(), ..).to_owned();
+        let mut v0 = w.get(0..a_dt.nrows(), ..).to_owned();
         if v0.norm_l2() == 0.0 {
-            v0 = Mat::ones(a_lo.nrows(), 1);
+            v0 = Mat::ones(a_dt.nrows(), 1);
         }
         self.tay_prefix = if self.krylov_reuse && p_eff > 0 { Some(tay_vecs) } else { None };
         self.prepared_reuse = self.krylov_reuse;
-        self.leja_ellipse_adapter.update(a_lo, v0.as_ref(), dt, self.krylov_reuse);
+        self.leja_ellipse_adapter.update(&a_dt, v0.as_ref(), 1.0, self.krylov_reuse);
 
         // update the leja ellipse parameters
         let (a, b, c) = self.leja_ellipse_adapter.get_bounds();

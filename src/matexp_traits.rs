@@ -17,7 +17,7 @@
 //!
 //! This module defines the interfaces used by the exponential integrators to
 //! evaluate products of phi-functions with vectors,
-//! $\varphi_k(t A) v$, where $\varphi_k$ is defined by
+//! $\varphi_k(\Delta t A) v$, where $\varphi_k$ is defined by
 //!
 //! $$ \varphi_0(z) = e^z, \qquad
 //!    \varphi_k(z) = \int_0^1 e^{(1-\theta) z} \frac{\theta^{k-1}}{(k-1)!} \thinspace d\theta $$
@@ -53,17 +53,16 @@ pub struct PhikvStatus {
     _err: f64,
 }
 
-/// Trait for implementors of a $\varphi_k(A \thinspace dt) v$ method for dense `A`.
+/// Trait for implementors of a $\varphi_k(\Delta t A) v$ method for dense `A`.
 ///
-/// The scalar type `T` defaults to `f64`. The time step `dt` is always a real
-/// `f64`.
+/// The scalar type `T` defaults to `f64`. The time step `dt` is `f64`.
 pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     /// Evaluates the phi-function vector product $\varphi_k(dt \thinspace A) v_0$.
     ///
     /// # Arguments
     ///
     /// * `a` - dense square matrix $A$
-    /// * `dt` - time step scale factor
+    /// * `dt` - time step size
     /// * `v0` - the vector (or matrix of column vectors) to which $\varphi_k$ is applied
     /// * `k` - the phi-function order
     /// * `par` - faer parallelism for the dense linear algebra
@@ -77,7 +76,7 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     ///
     /// Computes
     ///
-    /// $$ \sum_j \varphi_{k_j}(dt \thinspace A) \thinspace v_j $$
+    /// $$ \sum_j \varphi_{k_j}(\Delta t \thinspace A) \thinspace v_j $$
     ///
     /// where $k_j$ is `ks[j]` and $v_j$ is `vb[j]`. The default implementation
     /// calls [`DensePhikvEvaluator::apply_phi_k`] once per term in serial and
@@ -87,7 +86,7 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     /// # Arguments
     ///
     /// * `a` - dense square matrix $A$
-    /// * `dt` - time step scale factor
+    /// * `dt` - time step size
     /// * `vb` - slice of vectors $v_j$ to which each phi-function is applied
     /// * `ks` - slice of phi-function orders $k_j$, one per entry of `vb`
     /// * `par` - faer parallelism for the dense linear algebra
@@ -112,7 +111,6 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
         let mut out = Mat::zeros(a.nrows(), vb[0].ncols());
         // default loops over each phi_k function in serial
         for (v, k) in vb.iter().zip(ks) {
-            // if v.norm_l2() >= 0.0 {
             out += self.apply_phi_k(a, dt, v.as_ref(), *k, par);
         }
         out
@@ -127,7 +125,7 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     /// # Arguments
     ///
     /// * `_a` - dense square matrix $A$
-    /// * `_dt` - time step scale factor
+    /// * `_dt` - time step size
     /// * `_vb` - slice of rhs vectors to which the phi-function will be applied
     /// * `_ks` - slice of phi-function orders, one per entry of `_vb`
     /// * `_par` - faer parallelism for the dense linear algebra
@@ -143,7 +141,7 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     }
 }
 
-/// Trait for implementors of a $\varphi_k(A \thinspace dt) v$ method for sparse or
+/// Trait for implementors of a $\varphi_k(A \thinspace \Delta t) v$ method for sparse or
 /// matrix-free linear operator `A`.
 ///
 /// The scalar type `T` defaults to `f64`.
@@ -156,18 +154,23 @@ pub trait LinOpPhikvEvaluator<T: ComplexField = f64> {
     ///
     /// Computes
     ///
-    /// $$ \sum_j dt^{k_j} \varphi_{k_j}(dt \thinspace t A) \thinspace v_j $$
+    /// $$ \sum_j \tau^{k_j} \varphi_{k_j}(\tau \Delta t A) \thinspace v_j $$
     ///
-    /// where $k_j$ is `ks[j]`, $v_j$ is `vb[j]`, and $t$ is the scale
-    /// used to construct `a_lo`. Orders can be repeated or omitted. When
-    /// `dt` is 1, the result is the sum of $\varphi_{k_j}(t A) v_j$.
+    /// where $k_j$ is `ks[j]`, $v_j$ is `vb[j]`, and $\Delta t$ is the scale
+    /// used to construct `ext_a_dt`. Orders can be repeated or omitted.
+    ///
+    /// TODO:  Support multiple scaled steps, ```tau = &[f64]``` for
+    /// higher order exponential integration methods with multiple stages
+    /// with phi-function linear combinations which only differ by a scaling of the
+    /// argument to the phi-functions (support multiple fractional steps).
+    /// The number of returned Mats should be equal to tau.len().
     ///
     /// # Arguments
     ///
-    /// * `a_lo` - extended operator built using the same `vb` and `ks`; the
+    /// * `ext_a_dt` - extended operator built using the same `vb` and `ks`; the
     ///   vector values must not change between construction and evaluation
-    /// * `dt` - additional scale applied to the entire extended operator
-    /// * `vb` - slice of single-column vectors $v_j$ used to construct `a_lo`
+    /// * `tau` - step scale factor
+    /// * `vb` - slice of single-column vectors $v_j$ used to construct `ext_a_dt`
     /// * `ks` - slice of phi-function orders $k_j$, one per entry of `vb`
     /// * `par` - parallelism for internal dense linear algebra; implementations
     ///   may use their own configured parallelism for projected matrices
@@ -181,46 +184,52 @@ pub trait LinOpPhikvEvaluator<T: ComplexField = f64> {
     /// Panics if the vector shapes or orders do not match the operator.
     fn apply_phi_k_v(
         &mut self,
-        ext_a_lo: &DynRefExtendedLinOp,
-        dt: f64,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
         vb: &[MatRef<'_, T>],
         ks: &[usize],
         par: Par,
     ) -> Mat<T>;
 
-    /// Evaluates the phi-function vector product $\varphi_k(dt \thinspace A) v$.
+    /// Evaluates the phi-function vector product $\varphi_k(\Delta t \thinspace A) v$.
     ///
     /// Takes `&mut self` because implementations may update internal state,
     /// for example the adaptive Krylov dimension and work storage.
     ///
     /// # Arguments
     ///
-    /// * `a_lo` - linear operator $A$
-    /// * `dt` - time step scale factor
+    /// * `a_dt` - scaled linear operator $\Delta t A$
+    /// * `tau` - step scale factor
     /// * `v` - the vector to which $\varphi_k$ is applied
     /// * `k` - the phi-function order
     /// * `par` - parallelism for internal dense linear algebra
     ///
     /// # Returns
     ///
-    /// The product $\varphi_k(dt \thinspace A) v$, same size as `v`.
-    fn apply_phi_k(&mut self, a_lo: &dyn LinOp<T>, dt: f64, v: MatRef<T>, k: usize, par: Par) -> Mat<T>;
+    /// The product $\varphi_k(\Delta t \thinspace A) v$, same size as `v`.
+    fn apply_phi_k(
+        &mut self,
+        a_dt: &dyn LinOp<T>,
+        tau: f64,
+        v: MatRef<T>,
+        k: usize,
+        par: Par)
+    -> Mat<T>;
 
     /// Prepare for a subsequent `apply_*` call. Call this again whenever the
     /// operator or vectors change; cached data is not checked for changes.
     ///
     /// # Arguments
     ///
-    /// * `_a_lo` - extended linear operator $\tilde A$
-    /// * `_dt` - scale applied to the inner operator for spectrum preparation;
-    ///   normally the scale used to construct `_a_lo`
-    /// * `_vb` - slice of vectors used to construct `_a_lo`
+    /// * `_ext_a_dt` - extended linear operator $\tilde A$
+    /// * `_tau` - scale applied to the inner operator for spectrum preparation
+    /// * `_vb` - slice of vectors used to construct `_a_dt`
     /// * `_ks` - slice of phi-function orders, one per entry of `_vb`
     /// * `_par` - parallelism for internal dense linear algebra
     fn apply_prepare(
         &mut self,
-        _a_lo: &DynRefExtendedLinOp,
-        _dt: f64,
+        _ext_a_dt: &DynRefExtendedLinOp,
+        _tau: f64,
         _vb: &[MatRef<'_, T>],
         _ks: &[usize],
         _par: Par,

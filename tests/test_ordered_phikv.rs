@@ -127,25 +127,37 @@ fn cauchy_handles_reordered_and_repeated_zero_orders() {
 
 #[test]
 fn leja_reprepares_for_a_different_problem() {
+    let dt = 0.8;
+    // unscaled matrix A
     let a = matrix();
-    let a1 = 0.8 * a.as_ref();
+    // scaled matrix dt*A
+    let a_dt = dt * a.as_ref();
+
+    // different right hand sides for each call
     let v0 = Mat::from_fn(12, 1, |i, _| (i as f64 / 3.0).sin());
     let v1 = Mat::from_fn(12, 1, |i, _| (i as f64 / 4.0).cos());
     let vb0 = vec![v0.as_ref()];
     let ks0 = vec![2];
-    let ext0 = DynRefExtendedLinOp::new(0.4, &a, &vb0, &ks0);
+    // build extened linop with the original unscaled matrix A
+    let ext0 = DynRefExtendedLinOp::new(dt, &a, &vb0, &ks0);
     let vb1 = vec![v1.as_ref()];
     let ks1 = vec![3];
-    let ext1 = DynRefExtendedLinOp::new(0.4, &a1, &vb1, &ks1);
+
+    // build extened linop with the pre-scaled matrix dt*A
+    let ext1 = DynRefExtendedLinOp::new(1.0, &a_dt, &vb1, &ks1);
+
+    // init a single Leja PhikvEvaluator
     let mut eval = leja(true, 3);
-    eval.apply_prepare(&ext0, 0.4, &vb0, &ks0, Par::Seq);
-    let expected0 = PadeExpm::new(12).apply_phi_k(a.as_ref(), 0.4, v0.as_ref(), 2, Par::Seq);
+    eval.apply_prepare(&ext0, 1.0, &vb0, &ks0, Par::Seq);
+    let expected0 = PadeExpm::new(12).apply_phi_k(a.as_ref(), dt, v0.as_ref(), 2, Par::Seq);
     let first = eval.apply_phi_k_v(&ext0, 1.0, &vb0, &ks0, Par::Seq);
     assert!((first - expected0).norm_max() < 1e-8);
-    eval.apply_prepare(&ext1, 0.4, &vb1, &ks1, Par::Seq);
-    let expected = PadeExpm::new(12).apply_phi_k(a1.as_ref(), 0.4, v1.as_ref(), 3, Par::Seq);
+
+    // re-prepare the evaluator for a different rhs and phi order
+    eval.apply_prepare(&ext1, 1.0, &vb1, &ks1, Par::Seq);
+    let expected = PadeExpm::new(12).apply_phi_k(a_dt.as_ref(), 1.0, v1.as_ref(), 3, Par::Seq);
     let other = eval.apply_phi_k_v(&ext1, 1.0, &vb1, &ks1, Par::Seq);
-    let single = eval.apply_phi_k(&a1, 0.4, v1.as_ref(), 3, Par::Seq);
+    let single = eval.apply_phi_k(&a_dt, 1.0, v1.as_ref(), 3, Par::Seq);
     assert!((other - expected.as_ref()).norm_max() < 1e-8);
     assert!((single - expected).norm_max() < 1e-8);
 }

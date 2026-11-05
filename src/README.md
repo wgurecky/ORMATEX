@@ -2,8 +2,8 @@
 
 **O**ak **R**idge **MAT**rix **EX**ponential tools.
 
-ORMATEX computes the matrix exponential `exp(A t)`, its action on a vector
-`exp(A t) v0`, and the related phi-functions
+ORMATEX computes the matrix exponential `exp(A \Delta t)`, its action on a vector
+`exp(A \Delta t) v0`, and the related phi-functions
 
 ```text
 phi_0(z) = exp(z),    phi_{k+1}(z) = (phi_k(z) - 1/k!) / z
@@ -11,7 +11,7 @@ phi_0(z) = exp(z),    phi_{k+1}(z) = (phi_k(z) - 1/k!) / z
 
 For small dense matrices these are evaluated directly. For large and sparse (or
 matrix-free) operators `A`, Krylov subspace and Leja polynomial methods evaluate
-the vector products `phi_k(t A) v` using only matrix-vector products with `A`.
+the vector products `phi_k(\Delta t A) v` using only matrix-vector products with `A`.
 
 On top of these kernels the crate provides exponential time integrators for
 large systems of coupled ODEs
@@ -67,7 +67,7 @@ A time step is proposed with `step` and then committed with `accept_step`.
 
 ## Example: dense matrix exponential
 
-Compute `exp(A t)` for a small dense matrix with the Pade evaluator.
+Compute `exp(A \Delta t)` for a small dense matrix with the Pade evaluator.
 
 ```rust
 use ormatex::matexp_pade;

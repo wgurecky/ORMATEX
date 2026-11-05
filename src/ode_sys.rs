@@ -34,7 +34,6 @@
 //! * [`ExtendedLinOp`] and [`DynRefExtendedLinOp`] - augmented operators that allow
 //!   a linear combination of $\varphi_k$ function products to be evaluated with a
 //!   single matrix exponential action.
-//! * [`get_fd_jac`], [`get_fd_jac_shifted`] and [`apply_linop`] - helper functions.
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::matrix_free::LinOp;
@@ -134,11 +133,11 @@ fn build_extended_v(vb: &[MatRef<f64>], ks: &[usize], p: usize) -> (Mat<f64>, us
     (out, n)
 }
 
-/// Applies [[t*A, B], [0, K]] without temporary product matrices.
+/// Applies [[dt*A, B], [0, K]] without temporary product matrices.
 fn extended_apply(
     inner: &dyn LinOp<f64>,
     bmat: MatRef<f64>,
-    t: f64,
+    dt: f64,
     mut out: MatMut<f64>,
     rhs: MatRef<f64>,
     parallelism: Par,
@@ -151,7 +150,7 @@ fn extended_apply(
     assert_eq!(out.ncols(), rhs.ncols());
     let mut top = out.rb_mut().get_mut(0..n, ..);
     inner.apply(top.rb_mut(), rhs.get(0..n, ..), parallelism, stack);
-    faer::zip!(top.rb_mut()).for_each(|faer::unzip!(y)| *y = t * *y);
+    faer::zip!(top.rb_mut()).for_each(|faer::unzip!(y)| *y = dt * *y);
     if p == 0 {
         return;
     }
@@ -170,45 +169,24 @@ fn extended_apply(
     out.rb_mut().row_mut(n + p - 1).fill(0.0);
 }
 
-/// Apply a linear operator to a matrix or vector and return the result.
-///
-/// Convenience helper that allocates the output matrix (and uses faer's global
-/// parallelism setting), so it performs an extra allocation compared to calling
-/// `LinOp::apply` directly.
-///
-/// # Arguments
-///
-/// * `lop` - linear operator $A$
-/// * `q` - matrix or column vector to apply the operator to
-///
-/// # Returns
-///
-/// The product $A q$ as a new matrix with `lop.nrows()` rows and `q.ncols()` columns.
-pub fn apply_linop(lop: &impl LinOp<f64>, q: MatRef<f64>) -> Mat<f64> {
-    let mut out = faer::Mat::zeros(lop.nrows(), q.ncols());
-    let par = faer::get_global_parallelism();
-    let mut buffer = MemBuffer::new(lop.apply_scratch(q.ncols(), par));
-    lop.apply(out.as_mut(), q, par, MemStack::new(&mut buffer));
-    out
-}
 
 /// Augmented linear operator that owns its inner operator.
 ///
 /// Wraps a linear operator $A$ ($n \times n$) and applies the augmented
-/// $(n+p) \times (n+p)$ operator
+/// $(n+p) \times (n+p)$ operator, $\tilde A =$
 ///
 /// ```text
-/// [ t*A   B ]
-/// [  0    K ]
+/// [ dt*A   B ]
+/// [  0     K ]
 /// ```
 ///
-/// to a vector. Here `t` is a scale factor for the inner operator (typically
+/// to a vector. Here `dt` is a scale factor for the inner operator (typically
 /// the step size), $p$ is the largest order in `ks`, and $B$ contains the
 /// vectors in reverse order. Vectors with the same positive order are summed;
 /// missing orders have zero columns. $K$ is the shift matrix with ones on the
 /// first superdiagonal. The first $n$ entries of
 /// $\exp(\tau \tilde A) \tilde v$ are
-/// $\sum_j \tau^{k_j} \varphi_{k_j}(\tau t A) v_j$.
+/// $\sum_j \tau^{k_j} \varphi_{k_j}(\tau \Delta t A) v_j$.
 ///
 /// Use [`ExtendedLinOp::get_v`] to build the matching starting vector.
 ///
@@ -223,7 +201,7 @@ pub fn apply_linop(lop: &impl LinOp<f64>, q: MatRef<f64>) -> Mat<f64> {
 ///
 /// Both `nrows` and `ncols` report the extended size $n+p$.
 pub struct ExtendedLinOp<'a> {
-    t: f64,
+    dt: f64,
     inner_lop: Box<dyn LinOp<f64> + 'a>,
     bmat: faer::Mat<f64>,
     kmat: faer::Mat<f64>,
@@ -235,7 +213,7 @@ impl<'a> ExtendedLinOp<'a> {
     ///
     /// # Arguments
     ///
-    /// * `t` - scale factor applied to the inner operator (typically the step size)
+    /// * `dt` - scale factor applied to the inner operator (typically the global step size)
     /// * `inner_lop` - the inner $n \times n$ linear operator $A$
     /// * `vb` - nonempty collection of $n \times 1$ vectors
     /// * `ks` - phi-function order for each vector in `vb`
@@ -243,12 +221,12 @@ impl<'a> ExtendedLinOp<'a> {
     /// # Panics
     ///
     /// Panics if the orders, vector shapes, or inner operator dimensions do not match.
-    pub fn new(t: f64, inner_lop: Box<dyn LinOp<f64> + 'a>, vb: &[MatRef<f64>], ks: &[usize]) -> Self {
+    pub fn new(dt: f64, inner_lop: Box<dyn LinOp<f64> + 'a>, vb: &[MatRef<f64>], ks: &[usize]) -> Self {
         let (bmat, kmat) = build_extended_blocks(vb, ks);
         assert_eq!(inner_lop.nrows(), bmat.nrows());
         assert_eq!(inner_lop.ncols(), bmat.nrows());
         Self {
-            t,
+            dt,
             inner_lop,
             bmat,
             kmat,
@@ -263,6 +241,15 @@ impl<'a> ExtendedLinOp<'a> {
     /// A shared reference to the wrapped operator.
     pub fn inner_lop(&self) -> &dyn LinOp<f64> {
         self.inner_lop.as_ref()
+    }
+
+    /// Returns the scaled inner linear operator.
+    ///
+    /// # Returns
+    ///
+    /// The wrapped operator, $\Delta t A$.
+    pub fn inner_scaled_lop(&self) -> ScaledLinOp<'_> {
+        ScaledLinOp { inner_lop: self.inner_lop.as_ref(), scale: self.dt }
     }
 
     /// Create the starting vector for this extended linop.
@@ -290,7 +277,7 @@ impl<'a> ExtendedLinOp<'a> {
 
 impl<'a> fmt::Debug for ExtendedLinOp<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t={:?}, \n", self.t)
+        write!(f, "dt={:?}, \n", self.dt)
     }
 }
 
@@ -316,7 +303,7 @@ impl<'a> LinOp<f64> for ExtendedLinOp<'a> {
         extended_apply(
             &*self.inner_lop,
             self.bmat.as_ref(),
-            self.t,
+            self.dt,
             out,
             rhs,
             parallelism,
@@ -339,12 +326,12 @@ impl<'a> LinOp<f64> for ExtendedLinOp<'a> {
 /// Augmented linear operator that borrows its inner operator.
 ///
 /// Same construction as [`ExtendedLinOp`] (the augmented operator
-/// with blocks `t*A`, $B$, $0$, $K$), but the inner operator is held by
+/// with blocks `dt*A`, $B$, $0$, $K$), but the inner operator is held by
 /// reference as a `&dyn LinOp<f64>`, and `nrows`/`ncols` report the extended
 /// size $n+p$. This is the operator passed to the phi-function evaluators
 /// in [`crate::matexp_traits::LinOpPhikvEvaluator`].
 pub struct DynRefExtendedLinOp<'a> {
-    t: f64,
+    dt: f64,
     inner_lop: &'a dyn LinOp<f64>,
     bmat: faer::Mat<f64>,
     kmat: faer::Mat<f64>,
@@ -356,7 +343,7 @@ impl<'a> DynRefExtendedLinOp<'a> {
     ///
     /// # Arguments
     ///
-    /// * `t` - scale factor applied to the inner operator (typically the step size)
+    /// * `dt` - scale factor applied to the inner operator (typically the global step size)
     /// * `inner_lop` - the inner $n \times n$ linear operator $A$, borrowed
     /// * `vb` - nonempty collection of $n \times 1$ vectors
     /// * `ks` - phi-function order for each vector in `vb`
@@ -364,12 +351,12 @@ impl<'a> DynRefExtendedLinOp<'a> {
     /// # Panics
     ///
     /// Panics if the orders, vector shapes, or inner operator dimensions do not match.
-    pub fn new(t: f64, inner_lop: &'a dyn LinOp<f64>, vb: &[MatRef<f64>], ks: &[usize]) -> Self {
+    pub fn new(dt: f64, inner_lop: &'a dyn LinOp<f64>, vb: &[MatRef<f64>], ks: &[usize]) -> Self {
         let (bmat, kmat) = build_extended_blocks(vb, ks);
         assert_eq!(inner_lop.nrows(), bmat.nrows());
         assert_eq!(inner_lop.ncols(), bmat.nrows());
         Self {
-            t,
+            dt,
             inner_lop,
             bmat,
             kmat,
@@ -381,9 +368,18 @@ impl<'a> DynRefExtendedLinOp<'a> {
     ///
     /// # Returns
     ///
-    /// A shared reference to the wrapped operator.
+    /// A shared reference to the wrapped operator, $A$.
     pub fn inner_lop(&self) -> &dyn LinOp<f64> {
         self.inner_lop
+    }
+
+    /// Returns the scaled inner linear operator.
+    ///
+    /// # Returns
+    ///
+    /// The wrapped operator, $\Delta t A$.
+    pub fn inner_scaled_lop(&self) -> ScaledLinOp<'_> {
+        ScaledLinOp { inner_lop: self.inner_lop, scale: self.dt }
     }
 
     pub(crate) fn assert_orders(&self, ks: &[usize]) {
@@ -415,7 +411,7 @@ impl<'a> DynRefExtendedLinOp<'a> {
 
 impl<'a> fmt::Debug for DynRefExtendedLinOp<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t={:?}, \n", self.t)
+        write!(f, "dt={:?}, \n", self.dt)
     }
 }
 
@@ -442,7 +438,7 @@ impl<'a> LinOp<f64> for DynRefExtendedLinOp<'a> {
         extended_apply(
             self.inner_lop,
             self.bmat.as_ref(),
-            self.t,
+            self.dt,
             out,
             rhs,
             parallelism,
@@ -483,7 +479,6 @@ impl<'a> LinOp<f64> for DynRefExtendedLinOp<'a> {
 /// which is what the implicit integrators in this crate use, see
 /// [`OdeSys::fmass`] and [`crate::ode_implicit`].
 pub struct ShiftedLinOp<'a> {
-    t: f64,
     inner_lop: Box<dyn LinOp<f64> + 'a>,
     scale: f64,
     gamma: Option<f64>,
@@ -498,20 +493,17 @@ impl<'a> ShiftedLinOp<'a> {
     ///
     /// # Arguments
     ///
-    /// * `t` - time at which the operator is evaluated (informational only)
     /// * `inner_lop` - the wrapped operator $J$, typically the system Jacobian
     /// * `scale` - scale factor $s$ applied to $J$
     /// * `gamma` - shift factor $\gamma$; `None` disables the shift entirely
     /// * `mass` - optional mass matrix $M$; `None` uses the identity
     pub fn new(
-        t: f64,
         inner_lop: Box<dyn LinOp<f64> + 'a>,
         scale: f64,
         gamma: Option<f64>,
         mass: Option<Box<dyn LinOp<f64> + 'a>>,
     ) -> Self {
         Self {
-            t,
             inner_lop,
             scale,
             gamma,
@@ -519,9 +511,10 @@ impl<'a> ShiftedLinOp<'a> {
         }
     }
 }
+
 impl<'a> fmt::Debug for ShiftedLinOp<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t={:?}, \n", self.t)
+        write!(f, "scale={:?}, gamma={:?} \n", self.scale, self.gamma)
     }
 }
 
@@ -608,6 +601,57 @@ impl<'a> LinOp<f64> for ShiftedLinOp<'a> {
         panic!("Not Implemented");
     }
 }
+
+/// Wrapper to scale a linear operator.
+pub struct ScaledLinOp<'a> {
+    inner_lop: &'a dyn LinOp<f64>,
+    scale: f64,
+}
+
+impl<'a> fmt::Debug for ScaledLinOp<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "scale={:?}\n", self.scale)
+    }
+}
+
+impl<'a> LinOp<f64> for ScaledLinOp<'a> {
+    fn apply_scratch(&self, rhs_ncols: usize, parallelism: Par) -> StackReq {
+        self.inner_lop.apply_scratch(rhs_ncols, parallelism)
+    }
+
+    /// Number of rows in the linop
+    fn nrows(&self) -> usize {
+        self.inner_lop.nrows()
+    }
+
+    /// Number of cols in the linop
+    fn ncols(&self) -> usize {
+        self.inner_lop.ncols()
+    }
+
+    fn apply(
+        &self,
+        mut out: MatMut<f64>,
+        rhs: MatRef<f64>,
+        parallelism: Par,
+        stack: &mut MemStack,
+    ) {
+        self.inner_lop.apply(out.as_mut(), rhs, parallelism, stack);
+        faer::zip!(out.rb_mut()).for_each(|faer::unzip!(y)| *y = self.scale * *y);
+    }
+
+    fn conj_apply(
+        &self,
+        mut out: MatMut<'_, f64>,
+        rhs: MatRef<'_, f64>,
+        parallelism: Par,
+        stack: &mut MemStack,
+    ) {
+        self.inner_lop.conj_apply(out.as_mut(), rhs, parallelism, stack);
+        faer::zip!(out.rb_mut()).for_each(|faer::unzip!(y)| *y = self.scale * *y);
+    }
+}
+
 
 /// Matrix-free finite difference Jacobian linear operator.
 ///
@@ -923,7 +967,7 @@ pub trait OdeSys<'a>: Sync + Send {
         scale: f64,
         gamma: Option<f64>,
     ) -> ShiftedLinOp<'a> {
-        ShiftedLinOp::new(t, self.fjac(t, x), scale, gamma, self.fmass(t))
+        ShiftedLinOp::new(self.fjac(t, x), scale, gamma, self.fmass(t))
     }
 }
 
@@ -942,28 +986,6 @@ pub fn get_fd_jac<'a>(sys: &'a dyn OdeSys<'a>, t: f64, x: MatRef<f64>) -> FdJacL
     FdJacLinOp::new(t, x.to_owned(), sys, 1.0, None)
 }
 
-/// Wrap a jacobian operator in a shifted and scaled operator.
-///
-/// Returns the operator $\gamma I + s J$ (or $s J$ if `gamma` is `None`) with
-/// $J$ given by `inner_lop`. No mass matrix is applied, since no `OdeSys` is
-/// available here; use [`OdeSys::fjac_shifted`] if a mass matrix is required.
-///
-/// # Arguments
-///
-/// * `inner_lop` - the jacobian operator $J$ (for example from [`get_fd_jac`])
-/// * `t` - time at which the operator is evaluated
-/// * `scale` - scale factor $s$ applied to $J$
-/// * `gamma` - shift factor $\gamma$, or `None` for no shift
-pub fn get_fd_jac_shifted<'a>(
-    inner_lop: Box<dyn LinOp<f64> + 'a>,
-    t: f64,
-    scale: f64,
-    gamma: Option<f64>,
-) -> ShiftedLinOp<'a> {
-    // No OdeSys available here, so mass matrix is always None.
-    // Use OdeSys::fjac_shifted if a mass matrix is required.
-    ShiftedLinOp::new(t, inner_lop, scale, gamma, None)
-}
 
 #[cfg(test)]
 mod test_extended_linop {

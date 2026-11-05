@@ -595,10 +595,10 @@ impl KrylovExpm {
     ///
     /// # Arguments
     ///
-    /// * `ext_a_lo` - Extended linear operator built from $A$ and the vectors
-    ///   $v_1, \ldots, v_n$. It carries its own time scale, so `tau` is normally 1.0.
-    /// * `tau` - additional time step scale applied to `ext_a_lo`
-    /// * `vb` - slice of vectors used to build `ext_a_lo`, in the same order
+    /// * `ext_a_dt` - Extended linear operator built from $A$ and the vectors
+    ///   $v_1, \ldots, v_n$. It carries its own time scale, so $\tau$ is normally 1.0.
+    /// * `tau` - substep scale applied to `ext_a_dt`
+    /// * `vb` - slice of vectors used to build `ext_a_dt`, in the same order
     ///
     /// # Returns
     ///
@@ -614,15 +614,15 @@ impl KrylovExpm {
     ///   Math. 423 (2023) 114973.
     pub fn apply_linop_ext(
         &mut self,
-        ext_a_lo: &DynRefExtendedLinOp,
+        ext_a_dt: &DynRefExtendedLinOp,
         tau: f64,
         vb: &[MatRef<'_, f64>],
     ) -> Mat<f64> {
         // setup the extended rhs vector
-        let (w, n) = ext_a_lo.get_v(vb);
+        let (w, n) = ext_a_dt.get_v(vb);
 
         // compute phi_0(tau*A_ext)*v_ext with adaptive krylov dimension
-        let w = self.adapt_substepped(ext_a_lo, tau, w);
+        let w = self.adapt_substepped(ext_a_dt, tau, w);
 
         // extract first n rows
         w.get(0..n, 0..1).to_owned()
@@ -632,25 +632,25 @@ impl KrylovExpm {
 impl LinOpPhikvEvaluator for KrylovExpm {
     fn apply_phi_k_v(
         &mut self,
-        ext_a_lo: &DynRefExtendedLinOp,
-        dt: f64,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
         vb: &[MatRef<'_, f64>],
         ks: &[usize],
         _par: Par,
     ) -> Mat<f64> {
-        ext_a_lo.assert_orders(ks);
-        self.apply_linop_ext(ext_a_lo, dt, vb)
+        ext_a_dt.assert_orders(ks);
+        self.apply_linop_ext(ext_a_dt, tau, vb)
     }
 
     fn apply_phi_k(
         &mut self,
-        a_lo: &dyn LinOp<f64>,
-        dt: f64,
+        a_dt: &dyn LinOp<f64>,
+        tau: f64,
         v: MatRef<f64>,
         k: usize,
         _par: Par,
     ) -> Mat<f64> {
-        self.apply_phik_linop(a_lo, dt, v, k)
+        self.apply_phik_linop(a_dt, tau, v, k)
     }
 }
 
