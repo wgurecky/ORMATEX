@@ -1247,7 +1247,7 @@ impl LejaPhiEval {
     ///
     /// * `pm` - the output vector holding the polynomial approximation of
     ///    the matrix exponential-vector product.
-    /// * `ext_a_lo` - the linear operator A
+    /// * `ext_a_lo` - the extended linear operator $\tilde A$
     /// * `tau` - the substep size in [0, 1]
     /// * `u` - the rhs vector
     /// * `shift` - location on the real axis about which the
@@ -1933,7 +1933,7 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
     fn apply_prepare(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
-        tau: f64,
+        _tau: f64,
         vb: &[MatRef<'_, f64>],
         ks: &[usize],
         _par: faer::Par,
@@ -1942,7 +1942,8 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         println!("=== Updating Spectrum Parameters ===");
 
         ext_a_dt.assert_orders(ks);
-        let a_dt = ext_a_dt.inner_scaled_lop();
+        let a_lo = ext_a_dt.inner_lop();
+        let dt = ext_a_dt.dt;
         let p_eff = *ks.iter().max().expect("at least one order is required");
         let (mut w, _) = ext_a_dt.get_v(vb);
         let par = faer::get_global_parallelism();
@@ -1954,13 +1955,13 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
             w = out;
             tay_vecs.push(w.clone());
         }
-        let mut v0 = w.get(0..a_dt.nrows(), ..).to_owned();
+        let mut v0 = w.get(0..a_lo.nrows(), ..).to_owned();
         if v0.norm_l2() == 0.0 {
-            v0 = Mat::ones(a_dt.nrows(), 1);
+            v0 = Mat::ones(a_lo.nrows(), 1);
         }
         self.tay_prefix = if self.krylov_reuse && p_eff > 0 { Some(tay_vecs) } else { None };
         self.prepared_reuse = self.krylov_reuse;
-        self.leja_ellipse_adapter.update(&a_dt, v0.as_ref(), 1.0, self.krylov_reuse);
+        self.leja_ellipse_adapter.update(a_lo, v0.as_ref(), dt, self.krylov_reuse);
 
         // update the leja ellipse parameters
         let (a, b, c) = self.leja_ellipse_adapter.get_bounds();
@@ -2559,7 +2560,7 @@ pub fn complex_diag_leja_phikv_fitted(
     let vb_prep = [x.as_ref()];
     let ks = [k];
     let ext_prep = DynRefExtendedLinOp::new(dt, a_lo, &vb_prep, &ks);
-    leja_phikv_eval.apply_prepare(&ext_prep, dt, &vb_prep, &ks, faer::Par::Seq);
+    leja_phikv_eval.apply_prepare(&ext_prep, 1.0, &vb_prep, &ks, faer::Par::Seq);
 
     complex_diag_leja_phikv(leja_phikv_eval, dt, d_diag_re, d_diag_im, v_re, v_im, k, m)
 }

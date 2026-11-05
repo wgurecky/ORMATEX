@@ -42,7 +42,7 @@ use reborrow::ReborrowMut;
 /// Scales and orthogonalizes an Arnoldi residual using modified Gram-Schmidt.
 ///
 /// Given the already computed vector $A q_k$, computes
-/// $v = \mathrm{scale} \thinspace A q_k$. For each selected basis vector $q_i$,
+/// $v = \tau \thinspace A q_k$. For each selected basis vector $q_i$,
 /// computes $h_{i,k} = v^T q_i$ and updates $v \leftarrow v - h_{i,k} q_i$.
 /// Each projection uses the updated residual; `zip!` performs the updates in
 /// place without allocating temporary vectors. The scaling is fused into the
@@ -67,7 +67,7 @@ use reborrow::ReborrowMut;
 ///   and at least `k + 1` columns
 /// * `h` - Hessenberg column $k$, with at least `k + 1` entries, or `k + 2`
 ///   entries when `store_next` is true
-/// * `scale` - scale factor applied to the input vector
+/// * `tau` - scale factor applied to the input vector
 /// * `k` - zero-based index of the current Arnoldi iteration
 /// * `iom` - incomplete orthogonalization depth, at least 1; the residual is
 ///   orthogonalized against the `iom` most recent basis vectors, including the
@@ -88,7 +88,7 @@ fn arnoldi_orthogonalize<T>(
     mut residual: ColMut<T>,
     basis: MatRef<T>,
     mut h: ColMut<T>,
-    scale: T,
+    tau: T,
     k: usize,
     iom: usize,
     store_next: bool,
@@ -99,11 +99,11 @@ where
     // IOM window: the `iom` most recent basis vectors, ending at q_k.
     let first = (k + 1).saturating_sub(iom);
     // Fold the scale into the first projection: with v = A q_k unscaled,
-    // h = scale * (v^T q) and v <- scale * v - h q.
+    // h = tau * (v^T q) and v <- tau * v - h q.
     let qi = basis.col(first);
-    let ht = scale * (residual.as_ref().transpose() * qi);
+    let ht = tau * (residual.as_ref().transpose() * qi);
     h[first] = ht;
-    faer::zip!(residual.rb_mut(), qi).for_each(|faer::unzip!(y, x)| *y = *y * scale - ht * *x);
+    faer::zip!(residual.rb_mut(), qi).for_each(|faer::unzip!(y, x)| *y = *y * tau - ht * *x);
     for i in first + 1..=k {
         let qi = basis.col(i);
         let ht = residual.as_ref().transpose() * qi;
@@ -130,7 +130,7 @@ where
 /// # Arguments
 ///
 /// * `a_lo` - linear operator, sparse mat or method to apply mat to vec
-/// * `a_lo_scale` - scale factor on the linear operator
+/// * `tau` - scale factor on the linear operator
 /// * `k` - current krylov iteration
 /// * `n` - max krylov iteration
 /// * `iom` - incomplete ortho depth (at least 1)
@@ -141,7 +141,7 @@ where
 ///
 fn arnoldi_inner_lop<T>(
     a_lo: &dyn LinOp<T>,
-    a_lo_scale: T,
+    tau: T,
     k: usize,
     n: usize,
     iom: usize,
@@ -170,7 +170,7 @@ where
             residual,
             basis,
             hs.col_mut(k),
-            a_lo_scale,
+            tau,
             k,
             iom,
             store_next,
@@ -190,7 +190,7 @@ where
         residual.as_mut(),
         basis,
         hs.col_mut(k),
-        a_lo_scale,
+        tau,
         k,
         iom,
         store_next,
@@ -202,7 +202,7 @@ where
 /// Builds an orthonormal basis $Q$ of the Krylov subspace
 /// $\mathrm{span}\lbrace b, Ab, A^2 b, \ldots\rbrace $ and the corresponding upper
 /// Hessenberg matrix $H$ such that $H = Q^T A Q$ (with $A$ scaled by
-/// `a_lo_scale`). The starting vector is normalized internally, so the first
+/// `tau`). The starting vector is normalized internally, so the first
 /// column of $Q$ is $b / \Vert b\Vert_2$; the caller is responsible for
 /// re-applying the factor $\Vert b\Vert_2$ when needed.
 ///
@@ -217,7 +217,7 @@ where
 /// # Arguments
 ///
 /// * `a_lo` - linear operator, sparse mat or method to apply mat to vec
-/// * `a_lo_scale` - scale factor on the linear operator
+/// * `tau` - scale factor on the linear operator
 /// * `b` - initial vector $b$ (column) of the Krylov sequence `b, Ab, A^2 b, ...`
 /// * `n` - max krylov iteration
 /// * `iom` - incomplete ortho depth (at least 1; typically 2), i.e. each new
@@ -237,7 +237,7 @@ where
 /// Panics if `iom` is zero.
 pub fn arnoldi_lop<T>(
     a_lo: &dyn LinOp<T>,
-    a_lo_scale: T,
+    tau: T,
     b: MatRef<T>,
     n: usize,
     iom: usize,
@@ -271,7 +271,7 @@ where
     for k in 0..m {
         let breakdown_flag = arnoldi_inner_lop(
             a_lo,
-            a_lo_scale,
+            tau,
             k,
             m,
             iom,
@@ -316,7 +316,7 @@ where
 /// # Arguments
 ///
 /// * `a_lo` - linear operator, sparse mat or method to apply mat to vec
-/// * `a_lo_scale` - scale factor on the linear operator
+/// * `tau` - scale factor on the linear operator
 /// * `b` - initial vector $b$ (column) of the Krylov sequence `b, Ab, A^2 b, ...`.
 ///   The normalized $b$ is only written to the first column of `qs` if `i == 0`.
 /// * `hs` - hessenberg matrix. View of mutable matrix
@@ -341,7 +341,7 @@ where
 ///
 pub fn arnoldi_lop_restarted<T>(
     a_lo: &dyn LinOp<T>,
-    a_lo_scale: T,
+    tau: T,
     b: MatRef<T>,
     mut hs: MatMut<T>,
     mut qs: MatMut<T>,
@@ -394,7 +394,7 @@ where
         // the inner loop.
         breakdown_flag = arnoldi_inner_lop(
             a_lo,
-            a_lo_scale,
+            tau,
             k,
             max_krylov_dim,
             iom,

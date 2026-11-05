@@ -326,12 +326,13 @@ impl<'a> LinOp<f64> for ExtendedLinOp<'a> {
 /// Augmented linear operator that borrows its inner operator.
 ///
 /// Same construction as [`ExtendedLinOp`] (the augmented operator
-/// with blocks `dt*A`, $B$, $0$, $K$), but the inner operator is held by
+/// with blocks $\Delta t A$, $B$, $0$, $K$), but the inner operator is held by
 /// reference as a `&dyn LinOp<f64>`, and `nrows`/`ncols` report the extended
 /// size $n+p$. This is the operator passed to the phi-function evaluators
 /// in [`crate::matexp_traits::LinOpPhikvEvaluator`].
 pub struct DynRefExtendedLinOp<'a> {
-    dt: f64,
+    /// The time step size
+    pub dt: f64,
     inner_lop: &'a dyn LinOp<f64>,
     bmat: faer::Mat<f64>,
     kmat: faer::Mat<f64>,
