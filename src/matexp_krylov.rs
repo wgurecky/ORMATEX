@@ -43,6 +43,7 @@
 //!   Math. 423 (2023) 114973.
 use crate::arnoldi::{arnoldi_lop, arnoldi_lop_restarted};
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
+use crate::matexp_taylor::phik_taylor_banded_ext;
 use crate::ode_sys::DynRefExtendedLinOp;
 use crate::mat_utils::scaled_mm;
 use faer::matrix_free::LinOp;
@@ -363,12 +364,14 @@ impl KrylovExpm {
             let h = self.hs.get(0..h_dim + 1, 0..h_dim + 1);
             let q = self.qs.get(0..v0_dim, 0..h_dim + 1);
 
-            // compute the dense matrix exponential of the hessenberg
-            let mut unit_vec = faer::Mat::zeros(h.nrows(), 1);
-            unit_vec[(0, 0)] = 1.0;
-            let phi_h = self
-                .expmv
-                .apply_phi_k(h.as_ref(), 1.0, unit_vec.as_ref(), k, self.dense_par);
+            // compute the dense matrix exponential of the hessenberg and multiply by e1
+            // which is equal to taking the first col from matexp(h)
+            // let mut unit_vec = faer::Mat::zeros(h.nrows(), 1);
+            // unit_vec[(0, 0)] = 1.0;
+            // let phi_h = self
+            //    .expmv
+            //    .apply_phi_k(h.as_ref(), 1.0, unit_vec.as_ref(), k, self.dense_par);
+            let phi_h = phik_taylor_banded_ext(h.as_ref(), 1, self.iom-1, 16, k, self.dense_par).col(0).as_mat().to_owned();
             res = scaled_mm(beta, q.as_ref(), phi_h.as_ref(), faer::get_global_parallelism());
 
             // compute error estimate

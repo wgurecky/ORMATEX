@@ -840,7 +840,7 @@ pub fn dd_taylor(
     let hs = 1.0 / (2.0 as f64).powi(s);
 
     // compute phi_k(hs*h*Z) - exploits lower-triangular structure of hs*h*z
-    let mut f_out = phik_taylor_bidiag((hs * h * z).as_ref(), 0.0, 1.0, p, k);
+    let mut f_out = phik_taylor_bidiag((hs * h * z).as_ref(), p, k);
 
     // f_out is lower-triangular (result of phik_taylor_bidiag on a lower-triangular input).
     // Use triangular matmul for squaring and matvec to avoid touching the zero upper triangle.
@@ -2747,7 +2747,7 @@ mod test_matexp_leja {
         let (test_a, test_v) = gen_test_a();
 
         // compute the matrix matexp(dt*A)*v using dense impl
-        let expm_tay = phik_taylor_ext(test_a.as_ref(), 0, faer::Par::Seq);
+        let expm_tay = phik_taylor_ext(test_a.as_ref(), 16, 0, faer::Par::Seq);
         let expmv_tay_dense = expm_tay.as_ref() * test_v.as_ref();
 
         // compute the matrix matexp(dt*A)*v using matfree impl
@@ -2779,7 +2779,7 @@ mod test_matexp_leja {
         mat_mat_approx_eq(expmv_tay_pm.as_ref(), expmv_tay_dense.as_ref(), 1e-8);
 
         // compute the matrix phi_2(dt*A)*v using dense impl
-        let phi2v_tay = phik_taylor_ext((1.0 * &test_a).as_ref(), 2, faer::Par::Seq) * test_v.as_ref();
+        let phi2v_tay = phik_taylor_ext((1.0 * &test_a).as_ref(), 16, 2, faer::Par::Seq) * test_v.as_ref();
         let phi2v_pade = phi((1.0 * &test_a).as_ref(), 2, faer::Par::Seq) * test_v.as_ref();
         mat_mat_approx_eq(phi2v_pade.as_ref(), phi2v_tay.as_ref(), 1e-8);
     }
