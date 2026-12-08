@@ -169,7 +169,7 @@ class ExpRBIntegrator(IntegrateSys):
 
     @IntegrateSys.register_method(["epi3"], 3)
     def _step_epi3(self, dt: float, frhs_kwargs: dict) -> StepResult:
-        """
+        r"""
         Exponential Propagation Integrator 3, computes the solution update by:
 
         .. math::
@@ -205,6 +205,85 @@ class ExpRBIntegrator(IntegrateSys):
         else:
             self.Phi.set_lop(sys_jac_lop)
             y_update = self.Phi.eval_phis(phi_plan.ks[0], phi_plan.cdts[0], phi_rhs)
+
+        y_new = yt + dt * y_update
+        # no error est. avail
+        y_err = -1.0
+
+        return StepResult(t+dt, dt, y_new, y_err)
+
+    @IntegrateSys.register_method(["epi3v"], 3)
+    def _step_epi3v(self, dt: float, frhs_kwargs: dict) -> StepResult:
+        r"""
+        Exponential Propagation Integrator 3 (variant), computes the solution update by:
+
+        .. math::
+
+            y_{t+1} = y_t + dt * [\varphi_1(dt*J_t)F(t, y_t)
+                                + \varphi_2(dt*J_t)(dt*F'(t, y_t))
+                                + \varphi_3(dt*J_t)(2*R(t, y_t, y_{t-1}))]
+        """
+        t = self.t
+        yt = self.y_hist[0] # y_t
+        yp = self.y_hist[1] # y_{t-1}
+        tp = self.t_hist[1]
+
+        sys_jac_lop, fyt, fytt = ExpRBIntegrator._init_step(
+            t, yt, self.sys, frhs_kwargs, self.tol_fdt)
+
+        # residual
+        # rn = self._remf(tp, yp, fyt, sys_jac_lop, fytt)
+        rn = ExpRBIntegrator._remf(
+            tp, yp, t, yt, fyt, self.sys.frhs, frhs_kwargs,
+            sys_jac_lop, fytt)
+
+        phi_plan = PhiPlan(dt, (dt,), ((1, 2, 3),))
+        phi_rhs = (fyt, dt*fytt, 2.0*rn)
+
+        self.Phi.set_lop(sys_jac_lop)
+        y_update = self.Phi.eval_phis(phi_plan.ks[0], phi_plan.cdts[0], phi_rhs)
+
+        y_new = yt + dt * y_update
+        # no error est. avail
+        y_err = -1.0
+
+        return StepResult(t+dt, dt, y_new, y_err)
+
+    @IntegrateSys.register_method(["epi4"], 4)
+    def _step_epi4(self, dt: float, frhs_kwargs: dict) -> StepResult:
+        r"""
+        Exponential Propagation Integrator 4, computes the solution update by:
+
+        .. math::
+
+            y_{t+1} = y_t + dt * [\varphi_1(dt*J_t)F(t, y_t)
+                    + dt*\varphi_2(dt*J_t)F'(t, y_t)
+                    + \varphi_3(dt*J_t)(4*R(t, y_t, y_{t-1}) - (1/2)*R(t, y_t, y_{t-2}))
+                    + \varphi_3(dt*J_t)(6*R(t, y_t, y_{t-1}) - (3/2)*R(t, y_t, y_{t-2}))]
+        """
+        t = self.t
+        yt = self.y_hist[0] # y_t
+        yp = self.y_hist[1] # y_{t-1}
+        tp = self.t_hist[1]
+        ypp = self.y_hist[2] # y_{t-2}
+        tpp = self.t_hist[2]
+
+        sys_jac_lop, fyt, fytt = ExpRBIntegrator._init_step(
+            t, yt, self.sys, frhs_kwargs, self.tol_fdt)
+
+        # residuals
+        rnp = ExpRBIntegrator._remf(
+            tp, yp, t, yt, fyt, self.sys.frhs, frhs_kwargs,
+            sys_jac_lop, fytt)
+        rnpp = ExpRBIntegrator._remf(
+            tpp, ypp, t, yt, fyt, self.sys.frhs, frhs_kwargs,
+            sys_jac_lop, fytt)
+
+        phi_plan = PhiPlan(dt, (dt,), ((1, 2, 3, 4),))
+        phi_rhs = (fyt, dt*fytt, 4.0*rnp - 0.5*rnpp, 6.0*rnp - 1.5*rnpp)
+
+        self.Phi.set_lop(sys_jac_lop)
+        y_update = self.Phi.eval_phis(phi_plan.ks[0], phi_plan.cdts[0], phi_rhs)
 
         y_new = yt + dt * y_update
         # no error est. avail
@@ -433,8 +512,11 @@ class ExpRBIntegrator(IntegrateSys):
         return StepResult(t+dt, dt, y_new, y_err)
 
     def step(self, dt: float, frhs_kwargs: dict = {}) -> StepResult:
-        if len(self.y_hist) < 2 and self.method == "epi3":
+        if len(self.y_hist) < 2 and self.method.startswith("epi3"):
             return self._valid_methods["exprb3"](self, dt, frhs_kwargs)
+        elif len(self.y_hist) < 3 and self.method.startswith("epi4"):
+            print("fallback" , len(self.y_hist))
+            return self._valid_methods["exprb4"](self, dt, frhs_kwargs)
         else:
             return self._valid_methods[self.method](self, dt, frhs_kwargs)
 

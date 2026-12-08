@@ -30,6 +30,7 @@ def test_lotka_volterra_auto():
         ("epi2", "krylov", 2.0),
         #("epi2", "leja", 2.0),
         ("epi3", "dense", 3.0),
+        ("epi4", "dense", 4.0),
         ("exprb3", "pfd", 3.0),
         ("exprb3_pfd", "", 3.0),
         ("exp3_dense", "", 3.0)
