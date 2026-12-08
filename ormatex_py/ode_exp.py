@@ -167,7 +167,7 @@ class ExpRBIntegrator(IntegrateSys):
 
         return StepResult(t+dt, dt, y_new, y_err)
 
-    @IntegrateSys.register_method(["epi3"], 2)
+    @IntegrateSys.register_method(["epi3"], 3)
     def _step_epi3(self, dt: float, frhs_kwargs: dict) -> StepResult:
         """
         Exponential Propagation Integrator 3, computes the solution update by:

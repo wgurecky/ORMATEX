@@ -326,13 +326,24 @@ def decay_fun(e_new: float, e_old: float, gamma: float):
 
 
 @partial(jax.jit, static_argnames='n_leja_real')
-def complex_conj_leja_expmv(a_lo: LinOp, dt: float, u: jax.Array, shift: float, scale: float, leja_x: jax.Array, n_leja_real: int, coeffs: jax.Array, tol: float, abort_tol: float=1.0e10):
+def complex_conj_leja_expmv(
+        a_lo: LinOp,
+        dt: float,
+        u: jax.Array,
+        shift: float,
+        scale: float,
+        leja_x: jax.Array,
+        n_leja_real: int,
+        coeffs: jax.Array,
+        tol: float,
+        abort_tol: float=1.0e10
+):
     r"""
     Interpolation approx :math:`\mathrm{exp}(\delta t A)u` at real and conjugate complex
     leja points.
 
     leja_x[i] is real                for 0 <= i < n_leja_real
-    leja_x[i+1] = conj(leja_x[i])    for i >= n_leja_real
+    leja_x[i+1] = conj(leja_x[i])    for i >= n_leja_real and (i - n_leja_real) % 2 == 0
 
     Note: this method does not check if leja_x has the assumed structure
 
