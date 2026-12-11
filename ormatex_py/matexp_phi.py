@@ -77,8 +77,8 @@ def f_phi_k_inv(z: jax.Array, k: int, eps: float) -> (jax.Array, float):
 
 @partial(jax.jit, static_argnums=(1,2))
 def f_phi_k_ext(z: jax.Array, k: int, return_all: bool=False) -> jax.Array:
-    """
-    Computes phi_k(Z) for dense Z, using the stable but more expensive extension formula
+    r"""
+    Computes \phi_k(Z) for dense Z, using the stable but more expensive extension formula
     """
     N = _validate_args(z, k)
 
@@ -198,12 +198,8 @@ def _validate_args_appl(z: jax.Array, b: jax.Array, k: int):
 
 @partial(jax.jit, static_argnums=(2,))
 def f_phis_appl(z: jax.Array, b: jax.Array, flip_extension=False) -> jax.Array:
-    """
+    r"""
     Computes \sum_{k=0}^K phi_k(Z)b_k for dense Z and vector [b_k] = b, using an extension formula
-
-    Parameters:
-    width (float): The width of the rectangle.
-    height (float): The height of the rectangle.
     """
     N, M, B = _validate_args_appl(z, b, 0)
     K = M - 1 # the highest k-order is the number of vectors minus one
@@ -241,7 +237,7 @@ def f_phi_k_appl(
         flip_extension=False,
         return_all=False,
 ) -> jax.Array:
-    """
+    r"""
     Computes phi_k(Z)b for dense Z and vector b, using an extension formula.
 
     Parameters:

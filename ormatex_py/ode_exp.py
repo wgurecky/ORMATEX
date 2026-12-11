@@ -23,7 +23,8 @@ import numpy as np
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 import warnings
-from typing import Callable
+from typing import Callable, Tuple
+from dataclasses import dataclass
 
 from ormatex_py.phi_evaluator import (
     PhiEvaluator,
@@ -32,6 +33,7 @@ from ormatex_py.phi_evaluator import (
 
 from ormatex_py.ode_sys import (
     LinOp,
+    IntegrateMethod,
     IntegrateSys,
     OdeSys,
     OdeSplitSys,
@@ -43,32 +45,40 @@ from ormatex_py.matexp_leja import gen_leja_fast, gen_leja_conjugate, build_a_ti
         leja_shift_scale, real_leja_expmv_substep, complex_conj_leja_expmv_substep
 
 
+@dataclass
+class ObsoleteMethod:
+    names: list[str]
+    order: int
+    default_phi: str | None
+
+    def __call__(self, *args, **kwargs) -> StepResult:
+        ...
+
+
 @IntegrateSys.populate_valid_methods
 class ExpRBIntegrator(IntegrateSys):
 
     _deprecated_methods = {
-        "exprb2_dense": lambda: "dense",
-        "exprb2_pfd": lambda: "pfd",
-        # "exprb3_pfd": lambda: "pfd", # TODO: add this and remove dedicated exprb3_pfd once not needed
-        "exp_pfd": lambda: "pfd",
-        "exprb2_pfd_rs": lambda: "pfd_rs",
-        "exp_pfd_rs": lambda: "pdf_rs",
+        "exprb2_dense": ObsoleteMethod(["exprb2"], 2, "dense"),
+        "exprb2_pfd": ObsoleteMethod(["exprb2"], 2, "pfd"),
+        # "exprb3_pfd": ObsoleteMethod(["exprb3"], 2, "pfd"), # TODO: add this and remove dedicated exprb3_pfd once not needed
+        "exp_pfd": ObsoleteMethod(["exp"], 1, "pfd"),
+        "exprb2_pfd_rs": ObsoleteMethod(["exprb2"], 2, "pfd_rs"),
+        "exp_pfd_rs": ObsoleteMethod(["exp"], 1, "pfd_rs"),
     }
 
     # initialize valid methods with deprecated versions
     # the actual non-deprecated methods are populated using the class decorator
-    _valid_methods = IntegrateSys._valid_methods | _deprecated_methods
+    _valid_methods: dict[str, IntegrateMethod] = IntegrateSys._valid_methods | _deprecated_methods
 
     def __init__(self, sys: OdeSys, t0: float, y0: jax.Array, method="epi2", phi_method=None, **kwargs):
         # Exponential integration method
         self.method = method
-        if self.method not in self._valid_methods.keys():
-            raise AttributeError(f"{self.method} not in {self._valid_methods}")
 
         # handle deprecated methods
         if self.method in self._deprecated_methods.keys():
-            replacement_method = self.method.split("_", maxsplit=1)[0]
-            self.phi_method = self._deprecated_methods[self.method]()
+            replacement_method = self._deprecated_methods[self.method].names[0]
+            self.phi_method = self._deprecated_methods[self.method].default_phi
             warnings.warn(f"'{self.method}' is deprecated, please use "
                           f"'{replacement_method}' with phi_method='{self.phi_method}'.")
             if phi_method is not None:
@@ -78,6 +88,9 @@ class ExpRBIntegrator(IntegrateSys):
         else:
             # ensure that a phi_evaluator default is set
             self.phi_method = phi_method or self._valid_methods[self.method].default_phi
+
+        if self.method not in self._valid_methods.keys():
+            raise AttributeError(f"{self.method} not in {self._valid_methods}")
 
         # construct PhiEvaluator
         self.phi_method = self.phi_method or "krylov"
@@ -100,7 +113,7 @@ class ExpRBIntegrator(IntegrateSys):
     def _init_step(t: float, yt: jax.Array, sys, frhs_kwargs: dict, tol_fdt: float):
         """
         Computes inital linearizations and evaluations
-        J_yt = d[frhs]/dy(t), fyt = frhs(t), fytt = d[frhs]/dt(t)
+        J_yt = d[frhs]/dy(t, yt), fyt = frhs(t, yt), fytt = d[frhs]/dt(t, yt)
         """
         print("jit-compiling init_step kernel")
         sys_jac_lop = sys.fjac(t, yt, **frhs_kwargs)
@@ -122,8 +135,8 @@ class ExpRBIntegrator(IntegrateSys):
               sys_jac_lop_yt: LinOp, fytt: jax.Array):
         """
         Computes remainder
-        R(yr) = frhs(yr) - frhs(yt) - J_yt*(yr-yt) - fytt*(tr-t0)
-        where fytt = d[frhs]/dt(t)
+        R(yr) = frhs(tr, yr) - frhs(t, yt) - J_yt*(yr-yt) - fytt*(tr-t)
+        where fytt = d[frhs]/dt(t, yt)
         """
         print("jit-compiling remf kernel")
         dt = tr - t
@@ -313,6 +326,7 @@ class ExpRBIntegrator(IntegrateSys):
         sys_jac_lop, fyt, fytt = ExpRBIntegrator._init_step(
             t, yt, self.sys, frhs_kwargs, self.tol_fdt)
 
+        phi_rhs_0: Tuple
         if self.tol_fdt >= 0. and jnp.linalg.norm(fytt, ord=jax.numpy.inf) > self.tol_fdt:
             phi_plan = PhiPlan(dt, (dt, dt), ((1, 2), (3,)))
             phi_rhs_0 = (fyt, dt*fytt)
@@ -456,8 +470,8 @@ class ExpRBIntegrator(IntegrateSys):
 
         # 1st stage
         # prepare PhiEvaluator arguments
-        s1_k = (1,)         # Phi function order
-        s1_b = (dt * fyt,)  # Phi RHS
+        s1_k: Tuple = (1,)         # Phi function order
+        s1_b: Tuple = (dt * fyt,)  # Phi RHS
 
         # check for nonautonomous system
         if self.tol_fdt >= 0.:
@@ -525,7 +539,7 @@ class ExpRBIntegrator(IntegrateSys):
 class ExpLejaIntegrator(IntegrateSys):
 
     # new class list of valid methods
-    _valid_methods: dict[str, Callable] = {}
+    _valid_methods: dict[str, IntegrateMethod] = {}
 
     def __init__(self, sys: OdeSys, t0: float, y0: jax.Array, method="epi2_leja", **kwargs):
         # Exponential integration method
@@ -711,8 +725,12 @@ class ExpLejaIntegrator(IntegrateSys):
 @IntegrateSys.populate_valid_methods
 class ExpSplitIntegrator(IntegrateSys):
 
-    # new class list of valid methods
-    _valid_methods: dict[str, Callable] = {}
+    _deprecated_methods: dict[str, IntegrateMethod] = {
+    }
+
+    # initialize valid methods with deprecated versions
+    # the actual non-deprecated methods are populated using the class decorator
+    _valid_methods: dict[str, IntegrateMethod] = IntegrateSys._valid_methods | _deprecated_methods
 
     def __init__(self, sys: OdeSplitSys, t0: float, y0: jax.Array, method="exp3", **kwargs):
         self.method = method
@@ -733,7 +751,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
     def _remf(self, tr: float, yr: jax.Array,
               frhs_yt: jax.Array, sys_lop: LinOp, v=0.0):
-        """
+        r"""
         Computes remainder R(yr) = frhs(yr) - frhs(yt) - L*(yr-yt)
         """
         yt = self.y_hist[0]
@@ -743,7 +761,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
     @IntegrateSys.register_method(["exp1"], 1)
     def _step_exp1(self, dt: float) -> StepResult:
-        """
+        r"""
         Exponential Euler,
         computes the solution update by:
         y_{t+1} = y_t + dt*\varphi_1(dt*L_t)F(t, u_t)
@@ -761,7 +779,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
     @IntegrateSys.register_method(["exp2"], 2)
     def _step_exp2(self, dt: float) -> StepResult:
-        """
+        r"""
         Computes the solution update by:
         y_2 = y_t + c2*dt*\varphi_1(c2*dt*L_t)F(t, y_t)
         y_{t+1} = y_t + dt*\varphi_1(dt*L_t)F(t, y_t)
@@ -793,7 +811,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
     @IntegrateSys.register_method(["exp3"], 3)
     def _step_exp3(self, dt: float) -> StepResult:
-        """
+        r"""
         Computes the solution update by:
         y_2 = y_t + c2*dt*\varphi_1(c2*dt*L_t)F(t, y_t)
         y_3 = y_t + (2/3)*dt*\varphi_1((2/3)*dt*L_t)F(t, y_t) + (4./9./c2)*dt*\varphi_2((2/3)*dt*L_t)R_2
