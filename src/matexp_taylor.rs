@@ -673,7 +673,8 @@ pub struct TaylorExpm {
 }
 
 impl TaylorExpm {
-    fn new(&self, p: usize) -> Self {
+    /// Creates an Taylor series Phi-function evaluator with Taylor degree `p`
+    pub fn new(p: usize) -> Self {
         Self { order: p }
     }
 }
@@ -725,6 +726,10 @@ where
         let mut out = Mat::zeros(phi_k.nrows(), v0.ncols());
         matmul(out.as_mut(), Accum::Replace, phi_k.as_ref(), v0, T::one_impl(), par);
         out
+    }
+
+    fn apply_phi_k_e1(&self, a: MatRef<T>, dt: f64, k: usize, par: Par) -> Mat<T> {
+        phik_taylor_banded_ext((dt * a).as_ref(), self.bl, self.bu, 16, k, par).col(0).as_mat().to_owned()
     }
 }
 

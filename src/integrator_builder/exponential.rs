@@ -60,6 +60,7 @@ use crate::matexp_leja::{
     LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints,
 };
 use crate::matexp_pade::PadeExpm;
+use crate::matexp_taylor::{TaylorExpm, TaylorBandedExpm};
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use crate::ode_epirk::EpirkIntegrator;
 use crate::ode_exprb::ExprbIntegrator;
@@ -153,6 +154,12 @@ impl ExponentialMethod {
 ///   doi:10.13182/NSE10-81
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseExpmMethod {
+    /// Taylor series approximation with scaling and squaring.
+    /// Name: `taylor`.
+    Taylor,
+    /// Bandwidth aware Taylor series approximation with scaling and squaring.
+    /// Name: `taylorb`.
+    TaylorB,
     /// Pade approximation with scaling and squaring (up to 12 squarings).
     /// Name: `pade`.
     Pade,
@@ -176,6 +183,8 @@ impl FromStr for DenseExpmMethod {
     fn from_str(method: &str) -> Result<Self, Self::Err> {
         match method.to_ascii_lowercase().as_str() {
             "pade" => Ok(Self::Pade),
+            "taylor" => Ok(Self::Taylor),
+            "taylorb" => Ok(Self::TaylorB),
             "cram" | "cram_16" => Ok(Self::Cram16),
             "parabolic" => Ok(Self::Parabolic),
             _ => Err(IntegratorBuildError::new(format!(
@@ -190,7 +199,7 @@ impl FromStr for DenseExpmMethod {
 /// The action of $\varphi_k(hA)$ on a vector is approximated in the Krylov
 /// subspace $\mathcal K_m(A, v)$ built by Arnoldi iteration. The default
 /// values (see the `Default` impl) are: dense method `Pade`, `m = 100`,
-/// `max_dim = 100`, `iom = 2`, `max_substeps = 0`, `tol = 1e-8`,
+/// `max_dim = 300`, `iom = 2`, `max_substeps = 0`, `tol = 1e-8`,
 /// `dense_par = Par::Seq`.
 ///
 /// Options are validated when the integrator is built; see
@@ -217,9 +226,9 @@ pub struct KrylovOptions {
 impl Default for KrylovOptions {
     fn default() -> Self {
         Self {
-            dense_method: DenseExpmMethod::Pade,
+            dense_method: DenseExpmMethod::TaylorB,
             m: 100,
-            max_dim: 100,
+            max_dim: 300,
             iom: 2,
             max_substeps: 0,
             tol: 1e-8,
@@ -358,6 +367,8 @@ impl KrylovOptions {
 
     fn evaluator(&self) -> KrylovExpm {
         let dense: Box<dyn DensePhikvEvaluator> = match self.dense_method {
+            DenseExpmMethod::Taylor => Box::new(TaylorExpm::new(16)),
+            DenseExpmMethod::TaylorB => Box::new(TaylorBandedExpm::new(16, 1, self.iom-1)),
             DenseExpmMethod::Pade => Box::new(PadeExpm::new(12)),
             DenseExpmMethod::Cram16 => Box::new(matexp_cauchy::gen_cram_expm(16)),
             DenseExpmMethod::Parabolic => Box::new(matexp_cauchy::gen_parabolic_expm(24)),
