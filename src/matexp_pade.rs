@@ -80,6 +80,10 @@ where
         let phi_k = phi_ext(scaled.as_ref(), k, par);
         mm(phi_k.as_ref(), v0, par)
     }
+
+    fn apply_phi_k_e1(&self, a: MatRef<T>, dt: f64, k: usize, par: Par) -> Mat<T> {
+        phi_ext((dt * a).as_ref(), k, par).col(0).as_mat().to_owned()
+    }
 }
 
 /// Computes the matrix exponential $\exp(A \thinspace dt)$ for a real or complex matrix `A`.

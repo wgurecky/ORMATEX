@@ -73,6 +73,26 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     /// The product $\varphi_k(dt \thinspace A) v_0$, same size as `v0`.
     fn apply_phi_k(&self, a: MatRef<T>, dt: f64, v0: MatRef<T>, k: usize, par: Par) -> Mat<T>;
 
+    /// Evaluates the phi-function vector product $\varphi_k(dt \thinspace A) e_1$
+    /// where $e_1$ is the unit vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - dense square matrix $A$
+    /// * `dt` - time step scale factor
+    /// * `k` - the phi-function order
+    /// * `par` - faer parallelism for the dense linear algebra
+    ///
+    /// # Returns
+    ///
+    /// The product $\varphi_k(dt \thinspace A) e_1$
+    fn apply_phi_k_e1(&self, a: MatRef<T>, dt: f64, k: usize, par: Par) -> Mat<T> {
+        let mut unit_vec: Mat<T> = faer::Mat::zeros(a.nrows(), 1);
+        unit_vec[(0, 0)] = T::one_impl();
+        self.apply_phi_k(a, dt, unit_vec.as_ref(), k, par)
+    }
+
+
     /// Evaluates a linear combination of phi-function vector products.
     ///
     /// Computes

@@ -292,7 +292,7 @@ fn integrate_wrapper_rs<'py>(
     let phi_method: String =
         get_val_or_default(py, &kd_hash, String::from("phi_method"), String::from("krylov"));
     let expmv_method: String =
-        get_val_or_default(py, &kd_hash, String::from("expmv_method"), String::from("pade"));
+        get_val_or_default(py, &kd_hash, String::from("expmv_method"), String::from("taylorb"));
     let tol_fdt: f64 =
         get_val_or_default(py, &kd_hash, String::from("tol_fdt"), 1e-8);
     let tol: f64 =

@@ -364,14 +364,8 @@ impl KrylovExpm {
             let h = self.hs.get(0..h_dim + 1, 0..h_dim + 1);
             let q = self.qs.get(0..v0_dim, 0..h_dim + 1);
 
-            // compute the dense matrix exponential of the hessenberg and multiply by e1
-            // which is equal to taking the first col from matexp(h)
-            // let mut unit_vec = faer::Mat::zeros(h.nrows(), 1);
-            // unit_vec[(0, 0)] = 1.0;
-            // let phi_h = self
-            //    .expmv
-            //    .apply_phi_k(h.as_ref(), 1.0, unit_vec.as_ref(), k, self.dense_par);
-            let phi_h = phik_taylor_banded_ext(h.as_ref(), 1, self.iom-1, 16, k, self.dense_par).col(0).as_mat().to_owned();
+            // compute matexp hessenberg and multiply by e1: expm(Hm)*e1
+            let phi_h = self.expmv.apply_phi_k_e1(h.as_ref(), 1.0, k, self.dense_par);
             res = scaled_mm(beta, q.as_ref(), phi_h.as_ref(), faer::get_global_parallelism());
 
             // compute error estimate
@@ -543,11 +537,7 @@ impl KrylovExpm {
     ) -> Mat<f64> {
         let (q, h, _b) = arnoldi_lop(a_lo, 1.0, v0.as_ref(), self.m, self.iom);
         let beta = v0.norm_l2();
-        let mut unit_vec = faer::Mat::zeros(h.nrows(), 1);
-        unit_vec[(0, 0)] = 1.0;
-        let phi_v = self
-            .expmv
-            .apply_phi_k(h.as_ref(), dt, unit_vec.as_ref(), k, self.dense_par);
+        let phi_v = self.expmv.apply_phi_k_e1(h.as_ref(), dt, k, self.dense_par);
         return scaled_mm(beta, q.as_ref(), phi_v.as_ref(), faer::get_global_parallelism());
     }
 
