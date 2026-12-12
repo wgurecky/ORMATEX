@@ -35,7 +35,7 @@ use faer_traits::RealField;
 use num_traits::Float;
 use rand::prelude::*;
 use rand_distr::{StandardNormal, Uniform};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// Solves the square system $A X = B$ with a Householder QR factorization.
 ///
@@ -380,6 +380,31 @@ where
     fn apply_linop_to_vec(&self, t: T, x: MatRef<T>, w: MatRef<T>, s: Option<T>) -> Mat<T>;
 }
 
+// Use a bounded direction for the perturbation so an extremely small or
+// large direction does not require forming an unrepresentable step size.
+pub(crate) fn forward_difference_jvp<T: RealField + Float>(
+    x: MatRef<T>,
+    direction: MatRef<T>,
+    base_rhs: MatRef<T>,
+    evaluate_rhs: impl FnOnce(MatRef<T>) -> Mat<T>,
+) -> Mat<T> {
+    assert_eq!(x.shape(), direction.shape());
+    let direction_norm = direction.norm_max();
+    if direction_norm == T::zero() && !direction.has_nan() {
+        return Mat::zeros(base_rhs.nrows(), base_rhs.ncols());
+    }
+
+    let perturbation = <T as Float>::epsilon().sqrt() * Float::max(T::one(), x.norm_max());
+    let perturbed = Mat::from_fn(x.nrows(), x.ncols(), |i, j| {
+        x[(i, j)] + perturbation * (direction[(i, j)] / direction_norm)
+    });
+    let mut product = evaluate_rhs(perturbed.as_ref());
+    faer::zip!(product.as_mut(), base_rhs).for_each(|faer::unzip!(value, base)| {
+        *value = ((*value - *base) / perturbation) * direction_norm;
+    });
+    product
+}
+
 /// Finite difference Jacobian-vector product operator.
 ///
 /// If $A$ is the Jacobian of the right hand side $F$ (`frhs`), the
@@ -387,9 +412,11 @@ where
 ///
 /// $$ A w \approx \frac{F(x + \varepsilon w) - F(x)}{\varepsilon} $$
 ///
-/// with $\varepsilon = 0.5 \times 10^{-8} \Vert x\Vert_1$. The evaluation
-/// $F(x)$ is cached and reused when the $\ell_1$ norm of `x` is unchanged
-/// from the previous call.
+/// with $\varepsilon = \sqrt{\epsilon_{\mathrm{mach}}}
+/// \max(1, \Vert x\Vert_\infty) / \Vert w\Vert_\infty$ for nonzero `w`.
+/// A zero direction returns zero without evaluating a perturbed state. The
+/// base evaluation $F(t, x)$ is cached and reused only when both `t` and `x`
+/// match.
 #[derive(Clone)]
 pub struct JacobianRhsLinOp<'a, T>
 where
@@ -397,6 +424,9 @@ where
 {
     /// Function ref to RHS of the system
     frhs: &'a dyn Fn(T, MatRef<T>) -> Mat<T>,
+
+    /// Time of the cached evaluation, or `None` before the first evaluation.
+    t_tmp: Cell<Option<T>>,
 
     /// Pointer to storage for x vector cache
     x_tmp: RefCell<Mat<T>>,
@@ -410,25 +440,17 @@ where
     T: RealField + Float,
 {
     fn apply_linop_to_vec(&self, t: T, x: MatRef<T>, w: MatRef<T>, s: Option<T>) -> Mat<T> {
-        let x_norm_l1 = x.norm_l1();
-        if x_norm_l1 == self.x_tmp.borrow().as_ref().norm_l1() {
-            // we can reuse prior frhs eval
-        } else {
-            // must re-eval frhs (expensive)
-            *self.x_tmp.borrow_mut() = x.to_owned();
+        if self.t_tmp.get() != Some(t) || self.x_tmp.borrow().as_ref() != x {
             *self.fx_tmp.borrow_mut() = (self.frhs)(t, x);
+            *self.x_tmp.borrow_mut() = x.to_owned();
+            self.t_tmp.set(Some(t));
         }
-        // If A is a Jacobian, a Jacobian-vector product can be
-        // given as $`J w \approx (F(x + \eps w) - F(x)) / \eps `$
-        // let mut jw: Mat<T> = a * w_col;
-        let eps = T::from(0.5e-8).unwrap() * x_norm_l1;
-        let ieps = T::from(1.0).unwrap() / eps;
-        let x_pert = x + faer::Scale(eps) * w.as_ref();
-        let scaler = s.unwrap_or(T::from(1.0).unwrap());
-        let Jw: Mat<T> = faer::Scale(scaler)
-            * ((self.frhs)(t, x_pert.as_ref()) - (self.fx_tmp.borrow().as_ref()))
-            * faer::Scale(ieps);
-        Jw
+        let base_rhs = self.fx_tmp.borrow();
+        let mut product = forward_difference_jvp(x, w, base_rhs.as_ref(), |perturbed| {
+            (self.frhs)(t, perturbed)
+        });
+        product *= faer::Scale(s.unwrap_or_else(T::one));
+        product
     }
 }
 impl<'a, T> JacobianRhsLinOp<'a, T>
@@ -444,6 +466,7 @@ where
     pub fn new(frhs: &'a dyn Fn(T, MatRef<T>) -> Mat<T>, dim: usize) -> Self {
         Self {
             frhs,
+            t_tmp: Cell::new(None),
             x_tmp: RefCell::new(faer::Mat::zeros(dim, dim)),
             fx_tmp: RefCell::new(faer::Mat::zeros(dim, dim)),
         }
@@ -609,6 +632,31 @@ mod test_matexp_rs {
         let approx_jac_w = jac_linop.apply_linop_to_vec(1.0, x0.as_ref(), w.as_ref(), None);
 
         // check
-        mat_mat_approx_eq(approx_jac_w.as_ref(), true_jac_w.as_ref(), 1e-8);
+        // Forward differences have truncation error at the scale of sqrt(machine epsilon).
+        mat_mat_approx_eq(approx_jac_w.as_ref(), true_jac_w.as_ref(), 5e-8);
+    }
+
+    #[test]
+    fn test_jacobian_rhs_cache_at_zero_and_same_norm_states() {
+        let rhs_calls = Cell::new(0);
+        let rhs = |t: f64, x: MatRef<'_, f64>| {
+            rhs_calls.set(rhs_calls.get() + 1);
+            faer::mat![[1.0 + t * (1.0 + x[(0, 0)]) + x[(0, 0)].powi(2)]]
+        };
+        let jac = JacobianRhsLinOp::new(&rhs, 1);
+        let direction = faer::mat![[1.0]];
+        let zero = faer::mat![[0.0]];
+        let product = jac.apply_linop_to_vec(1.0, zero.as_ref(), zero.as_ref(), None);
+        assert_eq!(product[(0, 0)], 0.0);
+        assert_eq!(rhs_calls.get(), 1, "a zero direction only evaluates the base RHS");
+
+        for (t, state) in [(1.0, 0.0), (1.0, 1.0), (1.0, -1.0), (2.0, -1.0)] {
+            let x = faer::mat![[state]];
+            let product = jac.apply_linop_to_vec(t, x.as_ref(), direction.as_ref(), Some(2.0));
+            assert!((product[(0, 0)] - 2.0 * (t + 2.0 * state)).abs() < 1e-7);
+        }
+        assert_eq!(rhs_calls.get(), 8);
+        jac.apply_linop_to_vec(2.0, faer::mat![[-1.0]].as_ref(), direction.as_ref(), None);
+        assert_eq!(rhs_calls.get(), 9, "same time and state should reuse the cached RHS");
     }
 }

@@ -1,7 +1,7 @@
 /*
  * Copyright(c) 2025 UT-Battelle, LLC
  *
- * Licensed under the Apache License, Version 2.0 (the "License");
+ * Licensed under the Apache License, Version 2.0 (the "License")
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
  *
@@ -15,140 +15,328 @@
  */
 //! Jacobian-free Newton-Krylov solvers for implicit time integration.
 //!
-//! Provides [`jac_newton`], a general Newton solver for a nonlinear residual
-//! $G(x) = 0$ with a user supplied linearization, and [`jac_newton_sys`], a
-//! solver that works directly on an [`crate::ode_sys::OdeSys`]. In both cases the
-//! linear system in each Newton iteration is solved matrix-free with GMRES
-//! (`faer_gmres`), so the Jacobian is only accessed through matrix-vector
-//! products. Progress is printed to stdout.
+//! [`jac_newton`] solves a general nonlinear residual with a user-supplied
+//! linearization. [`jac_newton_sys`] works directly on an [`OdeSys`]. The linear
+//! systems are solved matrix-free with GMRES. Enable residual backtracking with
+//! [`NewtonOptions::line_search`]. Progress is printed to stdout.
 //!
 //! # References
 //!
 //! * Knoll, D. A. and Keyes, D. E., "Jacobian-free Newton-Krylov methods: a survey
 //!   of approaches and applications", J. Comput. Phys. 193(2) (2004) 357-397,
 //!   doi:10.1016/j.jcp.2003.08.010
-use crate::ode_sys::*;
+use crate::ode_sys::{OdeSys, ShiftedLinOp, StepError};
+use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use faer_gmres::gmres;
 
-/// Newton's method. Solves $G(x) = 0$ for $x$.
+/// Parameters for residual-based backtracking along a Newton direction.
+#[derive(Clone, Copy, Debug)]
+pub struct BacktrackingOptions {
+    /// Sufficient decrease coefficient in $(0, 1)$ (default: `1e-4`).
+    pub sufficient_decrease: f64,
+    /// Multiplier for the step length after rejection, in $(0, 1)$ (default: `0.5`).
+    pub reduction_factor: f64,
+    /// Maximum reductions after trying the full step (default: `20`).
+    pub max_backtracks: usize,
+}
+
+impl Default for BacktrackingOptions {
+    fn default() -> Self {
+        Self {
+            sufficient_decrease: 1e-4,
+            reduction_factor: 0.5,
+            max_backtracks: 20,
+        }
+    }
+}
+
+/// Stopping criteria and linear and nonlinear solver settings for Newton-Krylov.
+#[derive(Clone, Copy, Debug)]
+pub struct NewtonOptions {
+    /// Absolute tolerance on the residual 2-norm (default: `1e-8`).
+    pub residual_atol: f64,
+    /// Tolerance relative to the initial residual 2-norm, in $[0, 1)$ (default: `0`).
+    pub residual_rtol: f64,
+    /// Relative step size at or below which an unconverged solve reports stagnation
+    /// (default: `f64::EPSILON`). Uses infinity norms; zero only detects an unchanged state.
+    pub step_tol: f64,
+    /// Absolute tolerance on the GMRES residual 2-norm (default: `0`).
+    pub linear_atol: f64,
+    /// GMRES tolerance relative to the right-hand side 2-norm (default: `1e-8`).
+    pub linear_rtol: f64,
+    /// Maximum accepted Newton updates (default: `50`). Zero checks only the initial state.
+    pub max_iters: usize,
+    /// Maximum GMRES iterations per Newton update; must be positive (default: `1000`).
+    pub max_linear_iters: usize,
+    /// Optional residual backtracking (default: `None`, which takes full steps).
+    pub line_search: Option<BacktrackingOptions>,
+}
+
+impl Default for NewtonOptions {
+    fn default() -> Self {
+        Self {
+            residual_atol: 1e-8,
+            residual_rtol: 0.0,
+            step_tol: f64::EPSILON,
+            linear_atol: 0.0,
+            linear_rtol: 1e-8,
+            max_iters: 50,
+            max_linear_iters: 1000,
+            line_search: None,
+        }
+    }
+}
+
+impl NewtonOptions {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if !self.residual_atol.is_finite()
+            || self.residual_atol < 0.0
+            || !(0.0..1.0).contains(&self.residual_rtol)
+            || (self.residual_atol == 0.0 && self.residual_rtol == 0.0)
+        {
+            return Err(
+                "residual_atol must be finite and nonnegative, residual_rtol must be in [0, 1), and at least one must be positive",
+            );
+        }
+        if !self.linear_atol.is_finite()
+            || self.linear_atol < 0.0
+            || !self.linear_rtol.is_finite()
+            || self.linear_rtol < 0.0
+            || (self.linear_atol == 0.0 && self.linear_rtol == 0.0)
+        {
+            return Err(
+                "linear_atol and linear_rtol must be finite and nonnegative, and at least one must be positive",
+            );
+        }
+        if !self.step_tol.is_finite() || self.step_tol < 0.0 {
+            return Err("step_tol must be finite and nonnegative");
+        }
+        if self.max_linear_iters == 0 {
+            return Err("max_linear_iters must be positive");
+        }
+        if let Some(search) = self.line_search {
+            if !(0.0 < search.sufficient_decrease && search.sufficient_decrease < 1.0) {
+                return Err("sufficient_decrease must be in (0, 1)");
+            }
+            if !(0.0 < search.reduction_factor && search.reduction_factor < 1.0) {
+                return Err("reduction_factor must be in (0, 1)");
+            }
+        }
+        Ok(())
+    }
+}
+
+const ITERATION_LIMIT: usize = 1;
+const LINEAR_FAILURE: usize = 2;
+const LINE_SEARCH_FAILURE: usize = 3;
+const STAGNATION: usize = 4;
+const INVALID_INPUT: usize = 5;
+const NONFINITE_VALUE: usize = 6;
+
+fn newton_error(error_code: usize, msg: impl Into<String>) -> StepError {
+    StepError {
+        error_code,
+        msg: msg.into(),
+    }
+}
+
+/// Solves $G(x) = 0$ with Newton-Krylov and a user-supplied linearization.
 ///
-/// Jacobian-free Newton-Krylov. Iterates
+/// GMRES solves $J a = G(x)$ for the Newton correction $a$. The full step is
+/// $x - a$. With backtracking enabled, trial states $x - \alpha a$ must be finite
+/// and either meet the residual tolerance or have residual norm at most
+/// $(1 - c\alpha)\Vert G(x)\Vert_2$, where $c$ is the sufficient decrease
+/// coefficient. The acceptance test uses the actual nonlinear residual.
 ///
-/// $$ x_{k+1} = x_k - J^{-1} G(x_k) $$
-///
-/// where each Newton step is computed by solving $J a = G(x_k)$ for
-/// $a = x_k - x_{k+1}$ with GMRES, and then setting $x_{k+1} = x_k - a$.
-///
-/// The iteration returns $x_k$ when $\Vert G(x_k)\Vert_2 < \mathrm{tol}$ and either
-/// the last step was small, $\Vert a\Vert_2 < 0.1 \thinspace (1 + \Vert x_k\Vert_2)$, or at most
-/// one Newton step has been taken.
-///
-/// `'jac` is the lifetime of the Jacobian linear operator (tied to the ODE
-/// system object). `x0` is the initial guess and is cloned immediately, so
-/// its lifetime is decoupled from `'jac`.
+/// Success requires $\Vert G(x)\Vert_2 \le \max(\mathrm{atol},
+/// \mathrm{rtol}\Vert G(x_0)\Vert_2)$. The residual is checked at the initial
+/// state and after each accepted update. A small step alone indicates stagnation.
 ///
 /// # Arguments
 ///
 /// * `t` - time passed to `gf` and `gf_jac`
-/// * `x0` - initial guess
-/// * `gf` - residual function, `gf(t, x)` returns $G(x)$
+/// * `x0` - initial guess, an $n \times 1$ column
+/// * `gf` - residual function, `gf(t, x)` returns $G(x)$ with the same shape as `x`
 /// * `gf_jac` - linearization, `gf_jac(t, x)` returns the operator $J$ at $x$
-/// * `tol` - convergence tolerance on the 2-norm of the residual $G(x)$
-/// * `tol_lin` - tolerance passed to the GMRES linear solver
-/// * `iters` - maximum number of Newton iterations
-/// * `iters_lin` - maximum number of GMRES iterations per Newton iteration
-///
-/// # Returns
-///
-/// The solution $x$ with $G(x) \approx 0$.
+/// * `options` - tolerances, iteration limits and optional backtracking
 ///
 /// # Errors
 ///
-/// Returns a [`StepError`] with `error_code` 1 if Newton's method does not
-/// converge within `iters` iterations.
-///
-/// # Panics
-///
-/// Panics if the GMRES linear solve returns an error.
+/// Returns a [`StepError`] for iteration limit (1), linear solve failure (2),
+/// exhausted backtracking (3), stagnation (4), invalid input (5), or a
+/// non-finite state, residual or correction (6).
 pub fn jac_newton<'jac>(
     t: f64,
     x0: MatRef<'_, f64>,
     gf: &dyn Fn(f64, MatRef<f64>) -> Mat<f64>,
     gf_jac: &dyn Fn(f64, MatRef<f64>) -> ShiftedLinOp<'jac>,
-    tol: f64,
-    tol_lin: f64,
-    iters: usize,
-    iters_lin: usize,
+    options: &NewtonOptions,
 ) -> Result<Mat<f64>, StepError> {
-    println!("=== Newton Solve");
-    const TOL_STEP: f64 = 0.1;
-    let mut x = x0.to_owned();
-    let mut dx_norm = 1.0e20;
-    let mut a = faer::Mat::zeros(x.nrows(), x.ncols());
-    for i in 0..iters {
-        // eval G(x_k)
-        let gfn_x = gf(t, x.as_ref());
+    options
+        .validate()
+        .map_err(|msg| newton_error(INVALID_INPUT, msg))?;
+    if x0.ncols() != 1 {
+        return Err(newton_error(
+            INVALID_INPUT,
+            "Newton initial state must be a column vector",
+        ));
+    }
+    if !x0.is_all_finite() {
+        return Err(newton_error(
+            NONFINITE_VALUE,
+            "Newton initial state is not finite",
+        ));
+    }
 
-        // check for g(x) ~= zero
-        let norm_f = gfn_x.norm_l2();
-        let res_ok = norm_f < tol;
-        let step_ok = dx_norm < (TOL_STEP * (1.0 + x.norm_l2()));
-        print!("i: {i}, ||f(x_{i})||: {:0.6e} ", norm_f);
-        if (step_ok || i <= 1) && res_ok {
-            println!("< tol: {:0.5e}. converged after {i} newton steps.", tol);
-            return Ok(x);
+    let evaluate = |x: MatRef<'_, f64>| {
+        let residual = gf(t, x);
+        if residual.nrows() != x.nrows() || residual.ncols() != x.ncols() {
+            return Err(newton_error(
+                INVALID_INPUT,
+                "Newton residual shape does not match the state",
+            ));
+        }
+        Ok(residual)
+    };
+
+    let mut x = x0.to_owned();
+    let mut residual = evaluate(x.as_ref())?;
+    let mut residual_norm = residual.norm_l2();
+    if !residual_norm.is_finite() {
+        return Err(newton_error(
+            NONFINITE_VALUE,
+            "Newton initial residual norm is not finite",
+        ));
+    }
+    let target = options
+        .residual_atol
+        .max(options.residual_rtol * residual_norm);
+    println!("=== Newton Solve, initial residual: {residual_norm:.6e}, target: {target:.6e}");
+    if residual_norm <= target {
+        return Ok(x);
+    }
+
+    let mut a = Mat::zeros(x.nrows(), 1);
+    for iteration in 1..=options.max_iters {
+        let jac = gf_jac(t, x.as_ref());
+        if jac.nrows() != x.nrows() || jac.ncols() != x.nrows() {
+            return Err(newton_error(
+                INVALID_INPUT,
+                "Newton linearization shape does not match the state",
+            ));
+        }
+        a.fill(0.0);
+        let (lin_err, lin_iters) = gmres(
+            jac,
+            residual.as_ref(),
+            a.as_mut(),
+            options.max_linear_iters,
+            options.linear_rtol,
+            options.linear_atol,
+            None,
+            faer::get_global_parallelism(),
+        )
+        .map_err(|err| {
+            newton_error(
+                LINEAR_FAILURE,
+                format!("Newton iteration {iteration}: {err}"),
+            )
+        })?;
+        if !lin_err.is_finite() || !a.as_ref().is_all_finite() {
+            return Err(newton_error(
+                NONFINITE_VALUE,
+                format!("Newton iteration {iteration}: non-finite linear solve result"),
+            ));
         }
 
-        let jac_gfn_x = gf_jac(t, x.as_ref());
-        // Reset the GMRES solution buffer to zero each iteration so the
-        // initial residual is always b (not b - J*a_prev from last iteration).
-        a.fill(0.0);
-        // solve J * a = G(x_k) for a
-        let (lin_err, lin_iters) = gmres(
-            jac_gfn_x,
-            gfn_x.as_ref(),
-            a.as_mut(),
-            iters_lin,
-            tol_lin,
-            0.0,
-            None,
-            faer::get_global_parallelism()
-        )
-        .unwrap();
-        // apply a:  x_k+1 = x_k - a
-        x = x - a.as_ref();
-        dx_norm = a.norm_l2();
+        let mut alpha = 1.0;
+        let mut backtracks = 0;
+        let (trial, trial_residual, trial_norm) = loop {
+            let trial = x.as_ref() - Scale(alpha) * a.as_ref();
+            if trial.as_ref() == x.as_ref() {
+                return Err(newton_error(
+                    STAGNATION,
+                    format!(
+                        "Newton iteration {iteration}: step leaves the state unchanged (residual {residual_norm:.6e})"
+                    ),
+                ));
+            }
+            if trial.as_ref().is_all_finite() {
+                let trial_residual = evaluate(trial.as_ref())?;
+                let trial_norm = trial_residual.norm_l2();
+                let acceptable = options.line_search.is_none_or(|search| {
+                    trial_norm < residual_norm
+                        && trial_norm <= (1.0 - search.sufficient_decrease * alpha) * residual_norm
+                });
+                if trial_norm.is_finite() && (trial_norm <= target || acceptable) {
+                    break (trial, trial_residual, trial_norm);
+                }
+            }
+
+            let Some(search) = options.line_search else {
+                return Err(newton_error(
+                    NONFINITE_VALUE,
+                    format!(
+                        "Newton iteration {iteration}: non-finite trial state or residual norm"
+                    ),
+                ));
+            };
+            if backtracks == search.max_backtracks {
+                return Err(newton_error(
+                    LINE_SEARCH_FAILURE,
+                    format!(
+                        "Newton iteration {iteration}: line search exhausted after {backtracks} reductions (last step length {alpha:.6e}, current residual {residual_norm:.6e})"
+                    ),
+                ));
+            }
+            alpha *= search.reduction_factor;
+            backtracks += 1;
+        };
+
+        let mut step_norm = 0.0_f64;
+        faer::zip!(trial.as_ref(), x.as_ref()).for_each(|faer::unzip!(trial, previous)| {
+            step_norm = step_norm.max((*trial - *previous).abs());
+        });
         println!(
-            ", ||x_{}-x_{}||: {:0.6e},  Lin iters: {lin_iters}, Lin res: {:0.6e}",
-            i + 1,
-            i,
-            dx_norm,
-            lin_err
+            "Newton iteration {iteration}: residual {trial_norm:.6e}, step {step_norm:.6e}, alpha {alpha:.6e}, GMRES iterations {lin_iters}, GMRES residual {lin_err:.6e}"
         );
+        if trial_norm <= target {
+            return Ok(trial);
+        }
+        if step_norm <= options.step_tol * trial.norm_max().max(1.0) {
+            return Err(newton_error(
+                STAGNATION,
+                format!(
+                    "Newton iteration {iteration}: step too small (step {step_norm:.6e}, residual {trial_norm:.6e})"
+                ),
+            ));
+        }
+        x = trial;
+        residual = trial_residual;
+        residual_norm = trial_norm;
     }
-    let err = StepError {
-        error_code: 1,
-        msg: format!("Newton Failed"),
-    };
-    Err(err)
+
+    Err(newton_error(
+        ITERATION_LIMIT,
+        format!(
+            "Newton iteration limit ({}) reached with residual {residual_norm:.6e} (target {target:.6e})",
+            options.max_iters
+        ),
+    ))
 }
 
 /// Newton's method applied directly to an ODE system.
 ///
-/// Iterates
+/// Solves $W a = f(t, x)$ for the correction, where $W = \gamma M + s J$
+/// comes from [`OdeSys::fjac_shifted`]. With $s = 1$ and $\gamma = 0$ this is
+/// the standard Newton direction for $f(t, x) = 0$.
 ///
-/// $$ x_{k+1} = x_k - W^{-1} f(t, x_k), \qquad W = \gamma M + s J(t, x_k) $$
-///
-/// where $f$ is the system rhs, $J$ its Jacobian, $M$ the optional mass matrix
-/// and $W$ is obtained from [`crate::ode_sys::OdeSys::fjac_shifted`]. Each step
-/// solves $W a = f(t, x_k)$ with GMRES and sets $x_{k+1} = x_k - a$. With
-/// $s = 1$ and $\gamma = 0$ this is the standard Newton iteration for
-/// $f(t, x) = 0$.
-///
-/// The iteration returns when the 2-norm of the Newton step, $\Vert a\Vert_2$, is
-/// less than `tol`. Note that the GMRES solution buffer is not reset between
-/// iterations, so the previous step is used as the initial guess.
+/// Convergence and backtracking are based on $f(t, x)$, as in [`jac_newton`].
+/// A shifted or scaled $W$ can produce a direction that does not decrease this
+/// residual, in which case backtracking may fail. For a different residual
+/// (such as a time integration stage equation), use [`jac_newton`] with the
+/// corresponding residual and linearization.
 ///
 /// # Arguments
 ///
@@ -157,103 +345,207 @@ pub fn jac_newton<'jac>(
 /// * `gamma` - shift factor $\gamma$
 /// * `x0` - initial guess
 /// * `sys` - the ODE system
-/// * `tol` - convergence tolerance on the 2-norm of the Newton step
-/// * `tol_lin` - tolerance passed to the GMRES linear solver
-/// * `iters` - maximum number of Newton iterations
-/// * `iters_lin` - maximum number of GMRES iterations per Newton iteration
-///
-/// # Returns
-///
-/// The converged state $x$.
+/// * `options` - tolerances, iteration limits and optional backtracking
 ///
 /// # Errors
 ///
-/// Returns a [`StepError`] with `error_code` 1 if Newton's method does not
-/// converge within `iters` iterations.
-///
-/// # Panics
-///
-/// Panics if the GMRES linear solve returns an error.
+/// Returns the same errors as [`jac_newton`].
 pub fn jac_newton_sys<'a>(
     t: f64,
     scale: f64,
     gamma: f64,
     x0: MatRef<f64>,
     sys: &'a dyn OdeSys<'a>,
-    tol: f64,
-    tol_lin: f64,
-    iters: usize,
-    iters_lin: usize,
+    options: &NewtonOptions,
 ) -> Result<Mat<f64>, StepError> {
-    println!("=== Newton Solve");
-    let mut x: Mat<f64> = x0.to_owned();
-    let mut a = faer::Mat::zeros(x.nrows(), x.ncols());
-    for i in 0..iters {
-        // eval G(x_k)
-        let gfn_x = sys.frhs(t, x.as_ref());
-        // let jac_gfn_x = sys.fjac_shifted(t, x.as_ref(), 1.0, None);
-        // let lin_x = x.clone();
-        let jac_gfn_x = sys.fjac_shifted(t, x.as_ref(), scale, Some(gamma));
-        // solve J * a = G(x_k) for a
-        let (lin_err, lin_iters) = gmres(
-            &jac_gfn_x,
-            gfn_x.as_ref(),
-            a.as_mut(),
-            iters_lin,
-            tol_lin,
-            0.0,
-            None,
-            faer::get_global_parallelism()
-        )
-        .unwrap();
-        // apply a:  x_k+1 = x_k - a
-        x = x.as_ref() - a.as_ref();
-        let x_new_norm = a.norm_l2();
-        println!("Nonlinear iter: {i}, ||x_{} - x_{}||: {:0.6e},  Linear iters: {lin_iters}, Linear res: {:0.6e}", i+1, i, x_new_norm, lin_err);
-        if (x_new_norm) < tol {
-            return Ok(x);
-        }
-    }
-    let err = StepError {
-        error_code: 1,
-        msg: format!("Newton Failed"),
-    };
-    Err(err)
+    jac_newton(
+        t,
+        x0,
+        &|t, x| sys.frhs(t, x),
+        &|t, x| sys.fjac_shifted(t, x, scale, Some(gamma)),
+        options,
+    )
 }
 
 #[cfg(test)]
-mod test_newton {
-    use crate::test_common::*;
-    use assert_approx_eq::assert_approx_eq;
-
-    // bring everything from above (parent) module into scope
+mod tests {
     use super::*;
+    use crate::ode_sys::get_fd_jac;
+    use crate::test_common::TestQuadSys;
+    use std::cell::Cell;
+
+    fn scalar_jac(value: f64) -> ShiftedLinOp<'static> {
+        ShiftedLinOp::new(0.0, Box::new(faer::mat![[value]]), 1.0, None, None)
+    }
 
     #[test]
-    fn test_newton_quad() {
-        let init_sys_x: Mat<f64> = faer::Mat::full(1, 1, 2.0);
-        let my_test_sys = TestQuadSys::new(init_sys_x);
-
-        let x0: Mat<f64> = faer::Mat::full(1, 1, 2.0);
-
-        // Solve the nonlinear sys
-        let scale = 1.0;
-        let shift = 0.0;
-        let tol = 1e-8;
-        let xsol = jac_newton_sys(
+    fn checks_initial_and_final_residuals() {
+        let x0 = faer::mat![[1.0]];
+        let calls = Cell::new(0);
+        let residual = |_: f64, x: MatRef<'_, f64>| {
+            calls.set(calls.get() + 1);
+            faer::mat![[x[(0, 0)] - 1.0]]
+        };
+        let mut options = NewtonOptions {
+            max_iters: 0,
+            line_search: Some(BacktrackingOptions::default()),
+            ..NewtonOptions::default()
+        };
+        let solution = jac_newton(
             0.0,
-            scale,
-            shift,
             x0.as_ref(),
-            &my_test_sys,
-            tol,
-            1e-14,
-            100,
-            1000,
+            &residual,
+            &|_, _| unreachable!(),
+            &options,
         )
         .unwrap();
+        assert_eq!(solution[(0, 0)], 1.0);
+        assert_eq!(calls.replace(0), 1);
 
-        print!("sol: {:?}", xsol);
-        assert_approx_eq!(xsol.get(0, 0), 1.0, tol * 10.);
+        let x0 = faer::mat![[1.01]];
+        options.max_iters = 1;
+        let solution = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &|_, _| scalar_jac(1.0),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(solution[(0, 0)], 1.0);
+        assert_eq!(calls.get(), 2, "the first full step should be accepted");
+    }
+
+    #[test]
+    fn backtracking_converges_from_poor_initial_guess() {
+        let x0 = faer::mat![[0.1]];
+        let sys = TestQuadSys::new(x0.clone());
+        let mut options = NewtonOptions {
+            max_iters: 6,
+            ..NewtonOptions::default()
+        };
+        let err = jac_newton_sys(0.0, 1.0, 0.0, x0.as_ref(), &sys, &options).unwrap_err();
+        assert_eq!(err.error_code, ITERATION_LIMIT);
+
+        options.line_search = Some(BacktrackingOptions::default());
+        let solution = jac_newton_sys(0.0, 1.0, 0.0, x0.as_ref(), &sys, &options).unwrap();
+        assert!((solution[(0, 0)] - 1.0).abs() < options.residual_atol);
+    }
+
+    #[test]
+    fn rejects_nonfinite_trials_and_reuses_accepted_residual() {
+        let x0 = faer::mat![[9.0]];
+        let invalid_trials = Cell::new(0);
+        let residual_calls = Cell::new(0);
+        let linearizations = Cell::new(0);
+        let residual = |_: f64, x: MatRef<'_, f64>| {
+            let value = x[(0, 0)].sqrt() - 1.0;
+            if !value.is_finite() {
+                invalid_trials.set(invalid_trials.get() + 1);
+            }
+            residual_calls.set(residual_calls.get() + 1);
+            faer::mat![[value]]
+        };
+        let jac = |_: f64, x: MatRef<'_, f64>| {
+            linearizations.set(linearizations.get() + 1);
+            scalar_jac(0.5 / x[(0, 0)].sqrt())
+        };
+        let options = NewtonOptions {
+            line_search: Some(BacktrackingOptions::default()),
+            ..NewtonOptions::default()
+        };
+        let solution = jac_newton(0.0, x0.as_ref(), &residual, &jac, &options).unwrap();
+        assert!((solution[(0, 0)].sqrt() - 1.0).abs() <= options.residual_atol);
+        assert_eq!(invalid_trials.get(), 1);
+        assert_eq!(
+            residual_calls.get(),
+            1 + invalid_trials.get() + linearizations.get()
+        );
+    }
+
+    #[test]
+    fn shifted_direction_can_exhaust_line_search() {
+        let x0 = faer::mat![[2.0]];
+        let sys = TestQuadSys::new(x0.clone());
+        let options = NewtonOptions {
+            line_search: Some(BacktrackingOptions {
+                max_backtracks: 2,
+                ..BacktrackingOptions::default()
+            }),
+            ..NewtonOptions::default()
+        };
+        let err = jac_newton_sys(0.0, 1.0, -8.0, x0.as_ref(), &sys, &options).unwrap_err();
+        assert_eq!(err.error_code, LINE_SEARCH_FAILURE);
+        assert!(err.to_string().contains("after 2 reductions"));
+    }
+
+    #[test]
+    fn reports_singular_linear_solve_and_small_step() {
+        let x0 = faer::mat![[0.0]];
+        let options = NewtonOptions::default();
+        let residual = |_: f64, _: MatRef<'_, f64>| faer::mat![[1.0]];
+        let err = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &|_, _| scalar_jac(0.0),
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, LINEAR_FAILURE);
+        assert!(err.to_string().contains("GMRES"));
+
+        let err = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &|_, _| scalar_jac(1e20),
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, STAGNATION);
+    }
+
+    #[test]
+    fn uses_relative_residual_tolerance() {
+        let x0 = faer::mat![[100.0]];
+        let options = NewtonOptions {
+            residual_atol: 0.0,
+            residual_rtol: 0.6,
+            max_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let solution = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &|_, x| x.to_owned(),
+            &|_, _| scalar_jac(2.0),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(solution[(0, 0)], 50.0);
+    }
+
+    struct AffineSys;
+
+    impl<'a> OdeSys<'a> for AffineSys {
+        fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+            faer::mat![[2.0 * x[(0, 0)] - 1.0]]
+        }
+
+        fn fjac(&'a self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+            Box::new(get_fd_jac(self, t, x))
+        }
+    }
+
+    #[test]
+    fn finite_difference_newton_from_zero_state() {
+        let x0 = faer::mat![[0.0]];
+        let options = NewtonOptions {
+            max_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let solution = jac_newton_sys(0.0, 1.0, 0.0, x0.as_ref(), &AffineSys, &options).unwrap();
+        assert_eq!(solution[(0, 0)], 0.5);
     }
 }

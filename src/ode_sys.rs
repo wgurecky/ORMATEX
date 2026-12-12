@@ -35,6 +35,7 @@
 //!   a linear combination of $\varphi_k$ function products to be evaluated with a
 //!   single matrix exponential action.
 //! * [`get_fd_jac`], [`get_fd_jac_shifted`] and [`apply_linop`] - helper functions.
+use crate::mat_utils::forward_difference_jvp;
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::matrix_free::LinOp;
@@ -44,8 +45,7 @@ use std::{error::Error, fmt};
 
 /// Error returned when a time integrator fails to produce a step.
 ///
-/// Its `Display` implementation prints only the fixed text `StepError`;
-/// use the `error_code` and `msg` fields for details.
+/// Its `Display` implementation prints the failure message.
 #[derive(Debug)]
 pub struct StepError {
     /// Integrator specific error code
@@ -58,7 +58,7 @@ impl Error for StepError {}
 
 impl fmt::Display for StepError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "StepError")
+        f.write_str(&self.msg)
     }
 }
 
@@ -570,12 +570,12 @@ impl<'a> LinOp<f64> for ShiftedLinOp<'a> {
 /// as $L v$, where $J = \partial f / \partial x$ evaluated at the stored point
 /// $(t, x)$ is never formed. Each product is approximated by a forward difference
 ///
-/// $$ J v \approx \frac{f(t, x + \epsilon v) - f(t, x)}{\epsilon},
-/// \qquad \epsilon = 5 \times 10^{-9} \thinspace \max_i |x_i| $$
+/// $$ J v \approx \frac{f(t, x + h v) - f(t, x)}{h},
+/// \qquad h = \sqrt{\epsilon_{\mathrm{mach}}}
+/// \frac{\max(1, \Vert x\Vert_\infty)}{\Vert v\Vert_\infty} $$
 ///
-/// which costs one extra rhs evaluation per column of `v`. Note that $\epsilon$
-/// is not scaled by the norm of `v` and vanishes if $x = 0$. The mass matrix
-/// is not used by this operator.
+/// One extra rhs evaluation is needed per nonzero direction. A zero direction
+/// returns a zero product. The mass matrix is not used by this operator.
 pub struct FdJacLinOp<'a> {
     t: f64,
     x: Mat<f64>,
@@ -691,24 +691,18 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
         _ = parallelism;
         _ = stack;
 
-        let x_norm_l1 = self.x.norm_max().abs();
-        let eps = 0.5e-8 * x_norm_l1;
-        let ieps = self.scale * 1.0 / eps;
-
         for j in 0..out.ncols() {
-            let x_pert = self.x.as_ref() + faer::Scale(eps) * rhs.col(j).as_mat();
-
-            // compute unshifted jacobian vector product
-            let mut j_v = (self.frhs.frhs(self.t, x_pert.as_ref()) - self.frhs_x.as_ref())
-                * faer::Scale(ieps);
-
-            // compute optional shift
-            match self.gamma {
-                Some(gamma) => j_v += faer::Scale(gamma) * rhs.col(j).as_mat(),
-                _ => {}
+            let direction = rhs.col(j).as_mat();
+            let mut j_v = forward_difference_jvp(
+                self.x.as_ref(),
+                direction,
+                self.frhs_x.as_ref(),
+                |perturbed| self.frhs.frhs(self.t, perturbed),
+            );
+            j_v *= faer::Scale(self.scale);
+            if let Some(gamma) = self.gamma {
+                j_v += faer::Scale(gamma) * direction;
             }
-
-            // (gamma*I + scale*J) * v
             out.as_mut().col_mut(j).copy_from(j_v.col(0));
         }
     }
@@ -918,6 +912,48 @@ pub fn get_fd_jac_shifted<'a>(
     // No OdeSys available here, so mass matrix is always None.
     // Use OdeSys::fjac_shifted if a mass matrix is required.
     ShiftedLinOp::new(t, inner_lop, scale, gamma, None)
+}
+
+#[cfg(test)]
+mod test_fd_jac {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LinearSys {
+        evaluations: AtomicUsize,
+    }
+
+    impl<'a> OdeSys<'a> for LinearSys {
+        fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+            self.evaluations.fetch_add(1, Ordering::Relaxed);
+            faer::mat![[2.0 * x[(0, 0)]], [-x[(1, 0)]]]
+        }
+
+        fn fjac(&'a self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+            Box::new(get_fd_jac(self, t, x))
+        }
+    }
+
+    #[test]
+    fn fd_jac_handles_zero_state_and_scaled_directions() {
+        let sys = LinearSys { evaluations: AtomicUsize::new(0) };
+        let zero = faer::mat![[0.0], [0.0]];
+        let mut jac = get_fd_jac(&sys, 0.0, zero.as_ref());
+        let tiny = f64::MIN_POSITIVE * 0.125;
+        let directions = faer::mat![[0.0, 1.0, tiny, 1e300], [0.0, -0.5, -0.5 * tiny, -0.5e300]];
+        let product = apply_linop(&jac, directions.as_ref());
+        assert_eq!(sys.evaluations.load(Ordering::Relaxed), 4);
+        for j in 0..directions.ncols() {
+            assert_eq!(product[(0, j)], 2.0 * directions[(0, j)]);
+            assert_eq!(product[(1, j)], -directions[(1, j)]);
+        }
+
+        jac.set_op_x(1.0, faer::mat![[1.0], [-2.0]]);
+        jac.set_scale(2.0, Some(3.0));
+        let product = apply_linop(&jac, directions.as_ref().get(.., 0..2));
+        assert_eq!(sys.evaluations.load(Ordering::Relaxed), 6);
+        assert_eq!(product, faer::mat![[0.0, 7.0], [0.0, -0.5]]);
+    }
 }
 
 #[cfg(test)]

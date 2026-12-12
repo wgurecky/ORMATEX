@@ -16,8 +16,8 @@
 //! Builder for implicit (BDF and DIRK/SDIRK) time integrators.
 //!
 //! Provides [`ImplicitMethod`], the supported implicit schemes, and
-//! [`ImplicitIntegratorBuilder`], which validates the linear and nonlinear
-//! solver tolerances and constructs a boxed [`crate::ode_implicit::BdfIntegrator`] or
+//! [`ImplicitIntegratorBuilder`], which validates Newton-Krylov solver
+//! options and constructs a boxed [`crate::ode_implicit::BdfIntegrator`] or
 //! [`crate::ode_implicit::DirkIntegrator`]. Implicit stage equations are solved
 //! with a Newton-Krylov iteration, so these methods are suited to stiff
 //! problems.
@@ -33,7 +33,8 @@ use std::str::FromStr;
 use faer::prelude::*;
 
 use crate::ode_implicit::{BdfIntegrator, DirkIntegrator};
-use crate::integrator_builder::{positive_f64, BuiltIntegrator, IntegratorBuildError};
+use crate::integrator_builder::{BuiltIntegrator, IntegratorBuildError};
+use crate::newton::NewtonOptions;
 use crate::tableau_implicit::ImplicitBT;
 
 /// Implicit methods available from [`ImplicitIntegratorBuilder`].
@@ -99,19 +100,21 @@ impl FromStr for ImplicitMethod {
 /// Builder for implicit (BDF and DIRK/SDIRK) integrators.
 ///
 /// Holds the initial condition, method choice, and Newton-Krylov solver
-/// tolerances. Construct the integrator with
+/// options. Construct the integrator with
 /// [`ImplicitIntegratorBuilder::build`].
 pub struct ImplicitIntegratorBuilder {
     t0: f64,
     y0: Mat<f64>,
     method: ImplicitMethod,
-    tol_lin: f64,
-    tol_nlin: f64,
+    newton_options: NewtonOptions,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::newton::BacktrackingOptions;
+    use crate::ode_sys::OdeSys;
+    use faer::matrix_free::LinOp;
 
     #[test]
     fn parses_implicit_aliases() {
@@ -119,12 +122,48 @@ mod tests {
         assert_eq!(ImplicitMethod::from_str("implicit_euler"), Ok(ImplicitMethod::Bdf1));
         assert_eq!(ImplicitMethod::from_str("CN"), Ok(ImplicitMethod::CrankNicolson));
     }
+
+    // With y0 = 9 and dt = 1 the first BDF stage residual is sqrt(y) - 1.
+    struct DampedEulerSys;
+
+    impl<'a> OdeSys<'a> for DampedEulerSys {
+        fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+            let y = x[(0, 0)];
+            faer::mat![[2.0 * (y - 9.0) - (y.sqrt() - 1.0)]]
+        }
+
+        fn fjac(&'a self, _t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+            Box::new(faer::mat![[2.0 - 0.5 / x[(0, 0)].sqrt()]])
+        }
+
+        fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+            Some(Box::new(faer::mat![[2.0]]))
+        }
+    }
+
+    #[test]
+    fn configures_backtracking_for_bdf2_bootstrap() {
+        let y0 = faer::mat![[9.0]];
+        let builder = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf2);
+        let mut full_steps = builder.build().unwrap();
+        assert!(full_steps.step(&DampedEulerSys, 1.0).is_err());
+        assert_eq!(full_steps.time(), 0.0);
+        assert_eq!(full_steps.state(), y0);
+
+        let mut damped = builder
+            .with_newton_options(NewtonOptions {
+                line_search: Some(BacktrackingOptions::default()),
+                ..NewtonOptions::default()
+            })
+            .build()
+            .unwrap();
+        let step = damped.step(&DampedEulerSys, 1.0).unwrap();
+        assert!((step.y[(0, 0)] - 1.0).abs() < 3e-8);
+    }
 }
 
 impl ImplicitIntegratorBuilder {
-    /// Create a builder for an implicit integrator with default tolerances.
-    ///
-    /// The default linear and nonlinear solver tolerances are both `1e-8`.
+    /// Create a builder for an implicit integrator with default [`NewtonOptions`].
     ///
     /// # Arguments
     ///
@@ -136,34 +175,14 @@ impl ImplicitIntegratorBuilder {
             t0,
             y0: y0.to_owned(),
             method,
-            tol_lin: 1e-8,
-            tol_nlin: 1e-8,
+            newton_options: NewtonOptions::default(),
         }
     }
 
-    /// Set the tolerance of the linear (Krylov) solves inside the Newton iteration.
-    ///
-    /// Default: `1e-8`. Valid range: finite and strictly positive; this is
-    /// checked by [`ImplicitIntegratorBuilder::build`].
-    ///
-    /// # Arguments
-    ///
-    /// * `tol_lin` - linear solver tolerance
-    pub fn with_tol_lin(mut self, tol_lin: f64) -> Self {
-        self.tol_lin = tol_lin;
-        self
-    }
-
-    /// Set the tolerance of the Newton iteration for the implicit stage equations.
-    ///
-    /// Default: `1e-8`. Valid range: finite and strictly positive; this is
-    /// checked by [`ImplicitIntegratorBuilder::build`].
-    ///
-    /// # Arguments
-    ///
-    /// * `tol_nlin` - nonlinear (Newton) solver tolerance
-    pub fn with_tol_nlin(mut self, tol_nlin: f64) -> Self {
-        self.tol_nlin = tol_nlin;
+    /// Set the Newton-Krylov tolerances, iteration limits and optional line search.
+    /// The options are validated by [`Self::build`].
+    pub fn with_newton_options(mut self, options: NewtonOptions) -> Self {
+        self.newton_options = options;
         self
     }
 
@@ -177,13 +196,9 @@ impl ImplicitIntegratorBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an [`IntegratorBuildError`] if
-    ///
-    /// * `tol_lin` is not finite and strictly positive, or
-    /// * `tol_nlin` is not finite and strictly positive.
+    /// Returns an [`IntegratorBuildError`] if the Newton options are invalid.
     pub fn build(&self) -> Result<BuiltIntegrator, IntegratorBuildError> {
-        positive_f64("tol_lin", self.tol_lin)?;
-        positive_f64("tol_nlin", self.tol_nlin)?;
+        self.newton_options.validate().map_err(IntegratorBuildError::new)?;
 
         match self.method {
             ImplicitMethod::Bdf1 | ImplicitMethod::Bdf2 => Ok(Box::new(BdfIntegrator::new(
@@ -194,8 +209,7 @@ impl ImplicitIntegratorBuilder {
                     ImplicitMethod::Bdf2 => 2,
                     _ => unreachable!(),
                 },
-                self.tol_lin,
-                self.tol_nlin,
+                self.newton_options,
             ))),
             ImplicitMethod::CrankNicolson => self.build_dirk(ImplicitBT::crank_nicolson()),
             ImplicitMethod::Sdirk22 => self.build_dirk(ImplicitBT::sdirk22()),
@@ -211,8 +225,7 @@ impl ImplicitIntegratorBuilder {
             self.t0,
             self.y0.as_ref(),
             tableau,
-            self.tol_lin,
-            self.tol_nlin,
+            self.newton_options,
         )))
     }
 }

@@ -51,6 +51,7 @@ use crate::matexp_cauchy;
 use crate::matexp_leja::{complex_diag_leja_phikv_fitted, complex_diag_leja_phikv_static};
 use crate::matexp_pade::{phi_ext, PadeExpm};
 use crate::matexp_traits::DensePhikvEvaluator;
+use crate::newton::NewtonOptions;
 use crate::integrator_builder::{
     DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
     ExplicitIntegratorBuilder, ExplicitMethod, ImplicitIntegratorBuilder, ImplicitMethod,
@@ -348,8 +349,11 @@ fn integrate_wrapper_rs<'py>(
             .map_err(|err| PyValueError::new_err(err.to_string()))?
     } else if let Ok(implicit_method) = ImplicitMethod::from_str(&method) {
         ImplicitIntegratorBuilder::new(t0, y0_mat, implicit_method)
-            .with_tol_lin(tol_lin)
-            .with_tol_nlin(tol_nlin)
+            .with_newton_options(NewtonOptions {
+                linear_rtol: tol_lin,
+                residual_atol: tol_nlin,
+                ..NewtonOptions::default()
+            })
             .build()
             .map_err(|err| PyValueError::new_err(err.to_string()))?
     } else if let Ok(exponential_method) = ExponentialMethod::from_str(&method) {
