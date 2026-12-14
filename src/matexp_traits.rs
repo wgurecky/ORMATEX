@@ -35,8 +35,8 @@
 //! * M. Caliari, F. Cassini, F. Zivcovich, "BAMPHI: Chebyshev and rational
 //!   approximations of phi-functions applied to vectors", J. Comput. Appl.
 //!   Math. 423 (2023) 114973.
-use crate::ode_sys::DynRefExtendedLinOp;
-use faer::matrix_free::LinOp;
+use crate::ode_sys::{DynRefExtendedLinOp, StepError};
+use faer::matrix_free::{LinOp, Precond};
 use faer::prelude::*;
 use faer::Par;
 use faer_traits::ComplexField;
@@ -231,5 +231,66 @@ pub trait LinOpPhikvEvaluator<T: ComplexField = f64> {
         _ext: Option<(&DynRefExtendedLinOp, &Vec<MatRef<T>>)>,
     ) {
         // default is null-op
+    }
+
+    /// Fallible variant of [`Self::apply_prepare`].
+    ///
+    /// Evaluators that can fail during preparation (for example when building
+    /// preconditioners) may override this method so time integrators can return
+    /// a [`StepError`] instead of panicking. The default implementation calls
+    /// [`Self::apply_prepare`] and returns `Ok(())`.
+    fn try_apply_prepare(
+        &mut self,
+        a_lo: &dyn LinOp<T>,
+        dt: f64,
+        v: MatRef<T>,
+        k: usize,
+        ext: Option<(&DynRefExtendedLinOp, &Vec<MatRef<T>>)>,
+    ) -> Result<(), StepError> {
+        self.apply_prepare(a_lo, dt, v, k, ext);
+        Ok(())
+    }
+
+    /// Complex shifts $\gamma_i$ for evaluators that solve complex shifted
+    /// linear systems $(\gamma_i I + dt \cdot A) x_i = b_i$.
+    ///
+    /// Returning `None` (the default) indicates that the evaluator does not
+    /// solve complex shifted linear systems, so integrators skip querying
+    /// [`crate::ode_sys::OdeSys::fprecond_complex_batch`].
+    fn complex_precond_shifts(&self) -> Option<Vec<c64>> {
+        None
+    }
+
+    /// Fallible variant of [`Self::apply_phi_k_v`] that optionally accepts
+    /// step-scoped complex right preconditioners (one per shift returned by
+    /// [`Self::complex_precond_shifts`]).
+    ///
+    /// The default implementation ignores `preconds` and delegates to
+    /// [`Self::apply_phi_k_v`].
+    fn try_apply_phi_k_v_precond<'p>(
+        &mut self,
+        a_lo: &DynRefExtendedLinOp,
+        dt: f64,
+        vb: &Vec<MatRef<T>>,
+        _preconds: Option<&[Option<Box<dyn Precond<c64> + Send + 'p>>]>,
+    ) -> Result<Mat<T>, StepError> {
+        Ok(self.apply_phi_k_v(a_lo, dt, vb))
+    }
+
+    /// Fallible variant of [`Self::apply_phi_k`] that optionally accepts
+    /// step-scoped complex right preconditioners (one per shift returned by
+    /// [`Self::complex_precond_shifts`]).
+    ///
+    /// The default implementation ignores `preconds` and delegates to
+    /// [`Self::apply_phi_k`].
+    fn try_apply_phi_k_precond<'p>(
+        &mut self,
+        a_lo: &dyn LinOp<T>,
+        dt: f64,
+        v: MatRef<T>,
+        k: usize,
+        _preconds: Option<&[Option<Box<dyn Precond<c64> + Send + 'p>>]>,
+    ) -> Result<Mat<T>, StepError> {
+        Ok(self.apply_phi_k(a_lo, dt, v, k))
     }
 }

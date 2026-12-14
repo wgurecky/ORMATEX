@@ -60,7 +60,7 @@
 //!   19 (2010) 209-286, doi:10.1017/S0962492910000048
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::*;
-use crate::ode_traits::{IntegrateSys, StepperExponential};
+use crate::ode_traits::{IntegrateSys, StepperExponential, build_complex_preconds};
 use faer::prelude::*;
 use std::collections::VecDeque;
 
@@ -199,14 +199,20 @@ where
         let zero_mat = faer::Mat::zeros(y0.nrows(), 1);
         let vb = vec![zero_mat.as_ref(), fy0_dt.as_ref(), vb2.as_ref()];
         let ext_a_lo = DynRefExtendedLinOp::new(dt, sys_jac_lop.as_ref(), &vb);
-        self.expm.apply_prepare(
-            sys_jac_lop.as_ref(),
-            dt,
-            y0.as_ref(),
-            2,
-            Some((&ext_a_lo, &vb)),
-        );
-        let y_new = y0.as_ref() + self.expm.apply_phi_k_v(&ext_a_lo, 1.0, &vb);
+        let preconds = build_complex_preconds(&self.expm, sys, t, y0.as_ref(), dt)?;
+        if preconds.is_none() {
+            self.expm.try_apply_prepare(
+                sys_jac_lop.as_ref(),
+                dt,
+                y0.as_ref(),
+                2,
+                Some((&ext_a_lo, &vb)),
+            )?;
+        }
+        let y_new = y0.as_ref()
+            + self
+                .expm
+                .try_apply_phi_k_v_precond(&ext_a_lo, 1.0, &vb, preconds.as_deref())?;
 
         // return result
         Ok(StepResult::new(t + dt, dt, y_new, None))
@@ -264,14 +270,20 @@ where
         let zero_mat = faer::Mat::zeros(y0.nrows(), 1);
         let vb = vec![zero_mat.as_ref(), fy0_dt.as_ref(), vb2.as_ref()];
         let ext_a_lo = DynRefExtendedLinOp::new(dt, sys_jac_lop.as_ref(), &vb);
-        self.expm.apply_prepare(
-            sys_jac_lop.as_ref(),
-            dt,
-            y0.as_ref(),
-            2,
-            Some((&ext_a_lo, &vb)),
-        );
-        let y_new = y0.as_ref() + self.expm.apply_phi_k_v(&ext_a_lo, 1.0, &vb);
+        let preconds = build_complex_preconds(&self.expm, sys, t, y0.as_ref(), dt)?;
+        if preconds.is_none() {
+            self.expm.try_apply_prepare(
+                sys_jac_lop.as_ref(),
+                dt,
+                y0.as_ref(),
+                2,
+                Some((&ext_a_lo, &vb)),
+            )?;
+        }
+        let y_new = y0.as_ref()
+            + self
+                .expm
+                .try_apply_phi_k_v_precond(&ext_a_lo, 1.0, &vb, preconds.as_deref())?;
 
         // return result
         Ok(StepResult::new(t + dt, dt, y_new, None))
@@ -355,5 +367,145 @@ mod tests {
         assert!(result.err.is_none());
         solver.accept_step(result);
         assert_eq!(solver.time(), 0.01);
+    }
+
+    #[test]
+    fn epi_with_operator_cauchy_and_complex_preconditioner() {
+        use crate::matexp_operator_cauchy::{CauchySolverOptions, gen_cram_operator_expm};
+        use faer::matrix_free::{LinOp, Precond};
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct ComplexPrecondRequest {
+            time: f64,
+            scale: c64,
+            gamma: Option<c64>,
+        }
+
+        struct StiffDecaySys {
+            rates: Col<f64>,
+            requests: Mutex<Vec<ComplexPrecondRequest>>,
+            fail_setup: bool,
+        }
+
+        impl<'a> OdeSys<'a> for StiffDecaySys {
+            fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+                Mat::from_fn(x.nrows(), 1, |i, _| -self.rates[i] * x[(i, 0)])
+            }
+
+            fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+                Box::new(self.rates.map(|r| -*r).into_diagonal())
+            }
+
+            fn fprecond_complex(
+                &'a self,
+                t: f64,
+                _x: MatRef<'_, f64>,
+                scale: c64,
+                gamma: Option<c64>,
+            ) -> Result<Option<Box<dyn Precond<c64> + Send + 'a>>, StepError> {
+                if self.fail_setup {
+                    return Err(StepError {
+                        error_code: 99,
+                        msg: "complex precond setup failed".into(),
+                    });
+                }
+                self.requests.lock().unwrap().push(ComplexPrecondRequest {
+                    time: t,
+                    scale,
+                    gamma,
+                });
+                let g = gamma.unwrap_or(c64::new(0.0, 0.0));
+                let inv = self
+                    .rates
+                    .map(|r| c64::new(1.0, 0.0) / (g - scale * c64::new(*r, 0.0)));
+                Ok(Some(Box::new(inv.into_diagonal())))
+            }
+        }
+
+        let rates = faer::col![1.0_f64, 1.0e3, 1.0e5];
+        let y0 = faer::mat![[1.0_f64], [2.0], [3.0]];
+        let dt = 0.2;
+
+        // With exact complex Jacobi preconditioner, even max_iters = 1 converges.
+        let sys = StiffDecaySys {
+            rates: rates.clone(),
+            requests: Mutex::new(Vec::new()),
+            fail_setup: false,
+        };
+        let opts = CauchySolverOptions::default()
+            .with_max_iters(1)
+            .with_rtol(1e-12);
+        let expm = gen_cram_operator_expm::<f64>(16, opts);
+        let expected_shifts = expm.shifts();
+        let mut solver = EpirkIntegrator::new(0.5, y0.as_ref(), "epi3".to_string(), expm);
+
+        let step1 = solver.step(&sys, dt).unwrap();
+        for i in 0..3 {
+            let exact = (-dt * rates[i]).exp() * y0[(i, 0)];
+            assert!(
+                (step1.y[(i, 0)] - exact).abs() < 1e-10,
+                "row {i}: got {}, exact {exact}",
+                step1.y[(i, 0)]
+            );
+        }
+        solver.accept_step(step1);
+
+        // Second step exercises EPI3 (order 3 path)
+        let step2 = solver.step(&sys, dt).unwrap();
+        for i in 0..3 {
+            let exact = (-2.0 * dt * rates[i]).exp() * y0[(i, 0)];
+            assert!((step2.y[(i, 0)] - exact).abs() < 1e-10);
+        }
+
+        // Verify fprecond_complex received expected time, scale, and shifts
+        let reqs = sys.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2 * expected_shifts.len());
+        assert!(reqs.iter().all(|r| r.scale == c64::new(dt, 0.0)));
+        assert!(reqs.iter().filter(|r| r.time == 0.5).count() == expected_shifts.len());
+        assert!(reqs.iter().filter(|r| (r.time - 0.7).abs() < 1e-14).count() == expected_shifts.len());
+        for shift in &expected_shifts {
+            assert!(reqs.iter().any(|r| r.gamma == Some(*shift)));
+        }
+
+        // Verify preconditioner setup error propagates cleanly as StepError (no panic)
+        let bad_sys = StiffDecaySys {
+            rates: rates.clone(),
+            requests: Mutex::new(Vec::new()),
+            fail_setup: true,
+        };
+        let Err(err) = solver.step(&bad_sys, dt) else {
+            panic!("expected StepError from failing complex preconditioner");
+        };
+        assert_eq!(err.error_code, 99);
+        assert_eq!(err.msg, "complex precond setup failed");
+
+        // Verify wrong preconditioner shape from OdeSys::fprecond_complex returns StepError
+        struct WrongShapePrecondSys {
+            rates: Col<f64>,
+        }
+        impl<'a> OdeSys<'a> for WrongShapePrecondSys {
+            fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+                Mat::from_fn(x.nrows(), 1, |i, _| -self.rates[i] * x[(i, 0)])
+            }
+            fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+                Box::new(self.rates.map(|r| -*r).into_diagonal())
+            }
+            fn fprecond_complex(
+                &'a self,
+                _t: f64,
+                _x: MatRef<'_, f64>,
+                _scale: c64,
+                _gamma: Option<c64>,
+            ) -> Result<Option<Box<dyn Precond<c64> + Send + 'a>>, StepError> {
+                Ok(Some(Box::new(faer::matrix_free::IdentityPrecond { dim: 5 })))
+            }
+        }
+        let wrong_shape_sys = WrongShapePrecondSys { rates };
+        let Err(err) = solver.step(&wrong_shape_sys, dt) else {
+            panic!("expected StepError from wrong-shape complex preconditioner");
+        };
+        assert_eq!(err.error_code, 5);
+        assert!(err.msg.contains("5x5; expected 3x3"));
     }
 }

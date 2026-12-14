@@ -261,7 +261,7 @@ where
 /// * `m` - Krylov initial dimension or Leja/Taylor polynomial degree (`max_krylov_dim`)
 /// * `max_krylov_dim` - maximum Krylov dimension (100)
 /// * `iom` - incomplete orthogonalization depth, at least 1 (2)
-/// * `expmv_method` - Krylov dense method: `pade`, `cram`, `cram_16`, `parabolic` (`pade`)
+/// * `expmv_method` - Krylov dense method: `pade`, `cram`, `cram_8`, `cram_12`, `cram_16`, `parabolic` (`pade`)
 /// * `dd_method` - Leja/Taylor divided differences: `dd_phi` or `dd_taylor` (`dd_phi`)
 /// * `krylov_reuse` - Leja/Taylor, re-use Krylov information (False)
 /// * `max_substeps` - Krylov/Leja, number of equal substeps, 0 for none (0)
@@ -691,13 +691,17 @@ impl DensePhikvEvalRs {
     ///
     /// # Arguments
     ///
-    /// * `method` - `cram` or `cram_16` (CRAM, only order 16 is supported),
-    ///   `parabolic` (parabolic contour, even order), any other value selects Pade
+    /// * `method` - `cram` (CRAM of `order`, 8, 12, or 16), `cram_8` (CRAM order 8),
+    ///   `cram_12` (CRAM order 12), `cram_16` (CRAM order 16), `parabolic`
+    ///   (parabolic contour, even order), any other value selects Pade
     /// * `order` - order of the method; for Pade the maximum number of squarings
     #[new]
     pub fn new(method: String, order: usize) -> Self {
         let evaluator: Box<dyn DensePhikvEvaluator> = match method.as_str() {
-            "cram" | "cram_16" => Box::new(matexp_cauchy::gen_cram_expm(order)),
+            "cram" => Box::new(matexp_cauchy::gen_cram_expm(order)),
+            "cram_8" => Box::new(matexp_cauchy::gen_cram_expm(8)),
+            "cram_12" => Box::new(matexp_cauchy::gen_cram_expm(12)),
+            "cram_16" => Box::new(matexp_cauchy::gen_cram_expm(16)),
             "parabolic" => Box::new(matexp_cauchy::gen_parabolic_expm(order)),
             // pade is default
             _ => Box::new(PadeExpm::new(order)),

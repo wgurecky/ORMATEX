@@ -24,11 +24,42 @@
 //!
 //! * Hochbruck, M. and Ostermann, A., "Exponential integrators",
 //!   Acta Numerica 19 (2010) 209-286, doi:10.1017/S0962492910000048
+use crate::matexp_traits::LinOpPhikvEvaluator;
+use crate::ode_sys::{OdeSys, StepError, StepResult};
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::matrix_free::LinOp;
+use faer::matrix_free::{LinOp, Precond};
 use faer::prelude::*;
 
-use crate::ode_sys::{OdeSys, StepError, StepResult};
+/// Query an ODE system for step-scoped complex right preconditioners when the
+/// exponential evaluator solves complex shifted systems (such as Cauchy contour
+/// integral evaluators).
+pub(crate) fn build_complex_preconds<'b, T: LinOpPhikvEvaluator>(
+    expm: &T,
+    sys: &'b dyn OdeSys<'b>,
+    t: f64,
+    y0: MatRef<'_, f64>,
+    dt: f64,
+) -> Result<Option<Vec<Option<Box<dyn Precond<c64> + Send + 'b>>>>, StepError> {
+    let Some(gammas) = expm.complex_precond_shifts() else {
+        return Ok(None);
+    };
+    let built = sys.fprecond_complex_batch(t, y0, c64::new(dt, 0.0), &gammas)?;
+    if built.len() != gammas.len() {
+        return Err(StepError {
+            error_code: 5,
+            msg: format!(
+                "fprecond_complex_batch returned {} preconditioners; expected {}",
+                built.len(),
+                gammas.len()
+            ),
+        });
+    }
+    if built.iter().any(|p| p.is_some()) {
+        Ok(Some(built))
+    } else {
+        Ok(None)
+    }
+}
 
 /// Common interface for ODE integrators.
 ///

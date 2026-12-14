@@ -40,6 +40,7 @@ use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::matrix_free::{LinOp, Precond};
 use faer::prelude::*;
+use rayon::prelude::*;
 use reborrow::ReborrowMut;
 use std::{error::Error, fmt};
 
@@ -365,6 +366,16 @@ impl<'a> DynRefExtendedLinOp<'a> {
     /// A tuple `(v, n)` of the extended vector and the size $n$ of the original system.
     pub fn get_v(&self, vb: &Vec<MatRef<f64>>) -> (Mat<f64>, usize) {
         build_extended_v(vb)
+    }
+
+    /// Borrow the wrapped inner $n \times n$ linear operator $A$.
+    pub fn inner_lop(&self) -> &'a dyn LinOp<f64> {
+        self.inner_lop
+    }
+
+    /// Return the scale factor $t$ applied to the inner operator $A$.
+    pub fn scale(&self) -> f64 {
+        self.t
     }
 }
 
@@ -752,6 +763,10 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
 ///   implicit integrators. Default: built from `fjac` and `fmass`.
 /// * [`OdeSys::fprecond`] optionally supplies a right preconditioner for that
 ///   operator or for an explicit-stage mass solve. Default: no preconditioner.
+/// * [`OdeSys::fprecond_complex`] and [`OdeSys::fprecond_complex_batch`]
+///   optionally supply complex right preconditioners for shifted complex
+///   systems $\gamma M + s J$ (such as Cauchy contour integral exponential
+///   evaluators). Default: no preconditioner.
 ///
 /// The implicit integrators support a mass matrix; the explicit and exponential
 /// integrators ignore it and integrate $y^\prime = f(t, y)$. See [`OdeSys::fmass`].
@@ -934,6 +949,107 @@ pub trait OdeSys<'a>: Sync + Send {
         _gamma: Option<f64>,
     ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
         Ok(None)
+    }
+
+    /// Optionally construct a complex right preconditioner at $(t, x)$ for
+    /// $W = \gamma M + s J(t, x)$ with complex `scale` ($s$) and optional
+    /// complex shift `gamma` ($\gamma$).
+    ///
+    /// For exponential integrators using a Cauchy contour integral evaluator
+    /// ([`crate::matexp_operator_cauchy::OperatorCauchyExpm`]), $M = I$ (since
+    /// exponential integrators ignore [`Self::fmass`]), and each upper-half-plane
+    /// pole $\theta_i$ requests the shifted system
+    /// $(dt \cdot J(t, x) - \theta_i I) x_i = b_i$, i.e., `scale = c64::new(dt, 0.0)`
+    /// and `gamma = Some(-theta_i)`.
+    ///
+    /// Return `Ok(None)` to solve without preconditioning. A returned
+    /// [`Precond`] must be square, match the state dimension, be `Send`, and
+    /// apply a fixed, nonsingular approximation of $W^{-1}$ throughout the
+    /// linear solve. It may borrow the system; any data it needs from `x` must
+    /// be owned.
+    ///
+    /// Systems that can share setup work across all poles (for example
+    /// assembling an approximate Jacobian once at $(t, x)$ and factoring it for
+    /// each shift) may also override [`Self::fprecond_complex_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Return a [`StepError`] if preconditioner setup fails.
+    ///
+    /// # Example
+    ///
+    /// Complex Jacobi preconditioning for a diagonal decay system ($M = I$):
+    ///
+    /// ```
+    /// use faer::matrix_free::{LinOp, Precond};
+    /// use faer::prelude::*;
+    /// use ormatex::ode_sys::{OdeSys, StepError};
+    ///
+    /// struct Decay { rates: Col<f64> }
+    ///
+    /// impl<'a> OdeSys<'a> for Decay {
+    ///     fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+    ///         Mat::from_fn(x.nrows(), 1, |i, _| -self.rates[i] * x[(i, 0)])
+    ///     }
+    ///
+    ///     fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+    ///         Box::new(self.rates.map(|rate| -*rate).into_diagonal())
+    ///     }
+    ///
+    ///     fn fprecond_complex(
+    ///         &'a self, _t: f64, _x: MatRef<'_, f64>, scale: c64, gamma: Option<c64>,
+    ///     ) -> Result<Option<Box<dyn Precond<c64> + Send + 'a>>, StepError> {
+    ///         let gamma = gamma.unwrap_or(c64::new(0.0, 0.0));
+    ///         let inverse_diagonal = self.rates.map(|rate| {
+    ///             c64::new(1.0, 0.0) / (gamma - scale * c64::new(*rate, 0.0))
+    ///         });
+    ///         if inverse_diagonal
+    ///             .as_ref()
+    ///             .iter()
+    ///             .any(|value| !value.re.is_finite() || !value.im.is_finite() || *value == c64::new(0.0, 0.0))
+    ///         {
+    ///             return Err(StepError { error_code: 2, msg: "invalid complex Jacobi diagonal".into() });
+    ///         }
+    ///         Ok(Some(Box::new(inverse_diagonal.into_diagonal())))
+    ///     }
+    /// }
+    /// ```
+    fn fprecond_complex<'b>(
+        &'a self,
+        _t: f64,
+        _x: MatRef<'b, f64>,
+        _scale: c64,
+        _gamma: Option<c64>,
+    ) -> Result<Option<Box<dyn Precond<c64> + Send + 'a>>, StepError> {
+        Ok(None)
+    }
+
+    /// Optionally construct complex right preconditioners at $(t, x)$ for a
+    /// batch of shifts `gammas` with shared `scale`, corresponding to
+    /// $W_i = \gamma_i M + s J(t, x)$ for each $\gamma_i \in$ `gammas`.
+    ///
+    /// The default implementation invokes [`Self::fprecond_complex`] for each
+    /// shift in parallel using rayon. Override this method when setup work
+    /// (such as assembling an approximate Jacobian or element blocks at
+    /// $(t, x)$) can be performed once and reused across all shifts.
+    ///
+    /// The returned vector must have the same length as `gammas`, with entry
+    /// `i` corresponding to `gammas[i]`.
+    ///
+    /// # Errors
+    ///
+    /// Return a [`StepError`] if setup fails for any shift.
+    fn fprecond_complex_batch<'b>(
+        &'a self,
+        t: f64,
+        x: MatRef<'b, f64>,
+        scale: c64,
+        gammas: &[c64],
+    ) -> Result<Vec<Option<Box<dyn Precond<c64> + Send + 'a>>>, StepError> {
+        gammas
+            .par_iter()
+            .map(|&gamma| self.fprecond_complex(t, x, scale, Some(gamma)))
+            .collect()
     }
 }
 

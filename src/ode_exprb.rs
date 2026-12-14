@@ -55,7 +55,7 @@
 //!   19 (2010) 209-286, doi:10.1017/S0962492910000048
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::*;
-use crate::ode_traits::{IntegrateSys, StepperExponential};
+use crate::ode_traits::{IntegrateSys, StepperExponential, build_complex_preconds};
 use faer::prelude::*;
 use std::collections::VecDeque;
 
@@ -186,18 +186,23 @@ where
 
         // extended linear operator
         let ext_a_lo = DynRefExtendedLinOp::new(dt, sys_jac_lop.as_ref(), &vb);
-        self.expm.apply_prepare(
-            sys_jac_lop.as_ref(),
-            dt,
-            y0.as_ref(),
-            2,
-            Some((&ext_a_lo, &vb)),
-        );
+        let preconds = build_complex_preconds(&self.expm, sys, t, y0.as_ref(), dt)?;
+        if preconds.is_none() {
+            self.expm.try_apply_prepare(
+                sys_jac_lop.as_ref(),
+                dt,
+                y0.as_ref(),
+                2,
+                Some((&ext_a_lo, &vb)),
+            )?;
+        }
 
         // first stage
         let t_2 = t + dt;
         let y_2 = y0.as_ref()
-            + self.expm.apply_phi_k_v(&ext_a_lo, 1.0, &vb);
+            + self
+                .expm
+                .try_apply_phi_k_v_precond(&ext_a_lo, 1.0, &vb, preconds.as_deref())?;
 
         // nonlinear remainder
         let r_2 = self.remf(
@@ -211,9 +216,16 @@ where
             Some(v.as_ref()),
         );
 
-        // final stage
+        // final stage (reusing the same complex preconditioners)
         let y_new = y_2.as_ref()
-            + 2. * dt * self.expm.apply_phi_k(sys_jac_lop.as_ref(), dt, r_2.as_ref(), 3);
+            + 2. * dt
+                * self.expm.try_apply_phi_k_precond(
+                    sys_jac_lop.as_ref(),
+                    dt,
+                    r_2.as_ref(),
+                    3,
+                    preconds.as_deref(),
+                )?;
 
         // embedded error estimate
         let y_err = (y_new.as_ref() - y_2.as_ref()).as_ref().norm_l1().abs();
@@ -279,5 +291,77 @@ mod tests {
         assert!(result.err.is_some());
         solver.accept_step(result);
         assert_eq!(solver.time(), 0.01);
+    }
+
+    #[test]
+    fn exprb3_reuses_complex_preconditioners_across_both_stages() {
+        use crate::matexp_operator_cauchy::{CauchySolverOptions, gen_cram_operator_expm};
+        use faer::matrix_free::{LinOp, Precond};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Mildly nonlinear stiff system: y_i' = -r_i * y_i - 0.1 * y_i^2
+        struct NonlinearStiffSys {
+            rates: Col<f64>,
+            batch_calls: AtomicUsize,
+        }
+
+        impl<'a> OdeSys<'a> for NonlinearStiffSys {
+            fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+                Mat::from_fn(x.nrows(), 1, |i, _| {
+                    let yi = x[(i, 0)];
+                    -self.rates[i] * yi - 0.1 * yi * yi
+                })
+            }
+
+            fn fjac(&'a self, _t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+                let diag = Col::from_fn(x.nrows(), |i| -self.rates[i] - 0.2 * x[(i, 0)]);
+                Box::new(diag.into_diagonal())
+            }
+
+            fn fprecond_complex_batch(
+                &'a self,
+                _t: f64,
+                x: MatRef<'_, f64>,
+                scale: c64,
+                gammas: &[c64],
+            ) -> Result<Vec<Option<Box<dyn Precond<c64> + Send + 'a>>>, StepError> {
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                let diag = Col::from_fn(x.nrows(), |i| -self.rates[i] - 0.2 * x[(i, 0)]);
+                Ok(gammas
+                    .iter()
+                    .map(|&g| {
+                        let inv = diag.map(|d| c64::new(1.0, 0.0) / (g + scale * c64::new(*d, 0.0)));
+                        Some(Box::new(inv.into_diagonal()) as Box<dyn Precond<c64> + Send + 'a>)
+                    })
+                    .collect())
+            }
+        }
+
+        let sys = NonlinearStiffSys {
+            rates: faer::col![1.0_f64, 50.0, 500.0],
+            batch_calls: AtomicUsize::new(0),
+        };
+        let y0 = faer::mat![[1.0_f64], [0.5], [0.25]];
+        let dt = 0.05;
+
+        // Exact diagonal complex preconditioner allows max_iters = 1 on both stages
+        let opts = CauchySolverOptions::default()
+            .with_max_iters(1)
+            .with_rtol(1e-12);
+        let cauchy = gen_cram_operator_expm::<f64>(16, opts);
+        let mut solver_cauchy =
+            ExprbIntegrator::new(0.0, y0.as_ref(), "exprb3".to_string(), cauchy);
+
+        let krylov = KrylovExpm::new(Box::new(PadeExpm::new(12)), 6, 40, 1e-12, Some(10));
+        let mut solver_krylov =
+            ExprbIntegrator::new(0.0, y0.as_ref(), "exprb3".to_string(), krylov);
+
+        let res_cauchy = solver_cauchy.step(&sys, dt).unwrap();
+        let res_krylov = solver_krylov.step(&sys, dt).unwrap();
+
+        // Batch preconditioner setup must be called ONCE for the whole 2-stage step
+        assert_eq!(sys.batch_calls.load(Ordering::Relaxed), 1);
+        assert!((res_cauchy.y.as_ref() - res_krylov.y.as_ref()).norm_max() < 1e-9);
+        assert!(res_cauchy.err.is_some());
     }
 }

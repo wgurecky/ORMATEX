@@ -27,7 +27,7 @@
 //! $\exp(A t)$ and $\varphi_k(A t)$ (as dense matrices or as products with
 //! vectors) using one complex linear solve per pole. The poles are processed
 //! in parallel with rayon (see below). [`gen_cram_expm`] builds the Chebyshev rational
-//! approximation (CRAM) of order 16 and [`gen_parabolic_expm`] builds a
+//! approximation (CRAM) of order 8, 12, or 16 and [`gen_parabolic_expm`] builds a
 //! quadrature on a parabolic contour.
 //!
 //! # Parallelism
@@ -355,11 +355,11 @@ where
         // take real components
         let mut r_v: Mat<T> = real_mat(out_v.as_ref());
 
-        // If phi_0 was requested, apply shift
+        // If phi_0 was requested, apply shift to the summed output column
         for (idx, &k) in ks.iter().enumerate() {
-            // only apply shift to phi_0 col
+            // only apply shift to phi_0 terms
             if k == 0 {
-                let mut r_col = r_v.col_mut(idx);
+                let mut r_col = r_v.col_mut(0);
                 r_col += Scale(self.alpha_0.re) * vb.col(idx);
             }
         }
@@ -426,39 +426,52 @@ fn cast_c<T: Float>(m: MatRef<c64>) -> Mat<Complex<T>> {
     Mat::from_fn(m.nrows(), m.ncols(), |i, j| cast_c1(m[(i, j)]))
 }
 
-/// Generates a CRAM matrix exponential and phi-function evaluator.
+/// Generates the upper-half-plane poles, weights, and offset for CRAM of the given order.
 ///
-/// Builds a [`CauchyExpm`] from the poles and weights of the Chebyshev
-/// rational approximation method (CRAM) to the exponential on the negative
-/// real axis. Only order 16 is currently available, which uses 8 poles in the
-/// upper half plane. The approximation is best suited to matrices with
-/// spectrum near the negative real axis.
-///
-/// # Arguments
-///
-/// * `order` - order of the CRAM approximation; must be 16
-///
-/// # Returns
-///
-/// A [`CauchyExpm`] evaluator with the CRAM poles, weights and offset.
-///
-/// # Panics
-///
-/// Panics if `order` is not 16.
-///
-/// # References
-///
-/// * M. Pusa, "Rational approximations to the matrix exponential in burnup
-///   calculations", Nuclear Science and Engineering 169(2) (2011) 155-167,
-///   doi:10.13182/NSE10-81.
-pub fn gen_cram_expm<T>(order: usize) -> CauchyExpm<T>
+/// Supported orders: `8` (4 upper-half-plane poles), `12` (6 upper-half-plane
+/// poles), and `16` (8 upper-half-plane poles).
+pub(crate) fn cram_poles_weights<T>(order: usize) -> (Mat<Complex<T>>, Mat<Complex<T>>, Complex<T>)
 where
     T: RealField + Float + Send + Sync,
     Complex<T>: ComplexField<Real = T>,
 {
     let mut theta: Mat<c64> = Mat::zeros(order / 2, 1);
     let mut alpha: Mat<c64> = Mat::zeros(order / 2, 1);
-    match order {
+    let alpha_0_cram: c64 = match order {
+        8 => {
+            // Upper-half-plane poles and weights for CRAM of order 8
+            // (conjugated from ormatex_py/pfd_library/cram_poles.json).
+            theta[(0, 0)] = c64::new(-3.40853950146176610e+00, 8.77303456440808382e+00);
+            theta[(1, 0)] = c64::new(2.69490987367508705e-01, 6.08203259270007734e+00);
+            theta[(2, 0)] = c64::new(2.29224914782106737e+00, 3.60077149607712288e+00);
+            theta[(3, 0)] = c64::new(3.22094524505434832e+00, 1.19361960541934420e+00);
+
+            alpha[(0, 0)] = c64::new(2.81297571618153060e-02, 1.15773845688709361e-02);
+            alpha[(1, 0)] = c64::new(-6.32588053732671685e-01, -4.43923102700155614e-01);
+            alpha[(2, 0)] = c64::new(2.43624073292487386e+00, 3.71675564086061927e+00);
+            alpha[(3, 0)] = c64::new(-1.83177171063292410e+00, -9.52560812994381934e+00);
+
+            c64::new(1.17226015561300301e-08, 0.)
+        }
+        12 => {
+            // Upper-half-plane poles and weights for CRAM of order 12
+            // (conjugated from ormatex_py/pfd_library/cram_poles.json).
+            theta[(0, 0)] = c64::new(-6.99868735600725866e+00, 1.39959160985682356e+01);
+            theta[(1, 0)] = c64::new(-2.23596764992154551e+00, 1.11092957373756551e+01);
+            theta[(2, 0)] = c64::new(8.51707757957444467e-01, 8.50383241086511177e+00);
+            theta[(3, 0)] = c64::new(2.91786925318734580e+00, 6.01734562905977022e+00);
+            theta[(4, 0)] = c64::new(4.20612492770886259e+00, 3.59092059075373449e+00);
+            theta[(5, 0)] = c64::new(4.82749417456394347e+00, 1.19398793773608691e+00);
+
+            alpha[(0, 0)] = c64::new(8.18433648880640221e-04, -5.81354334504710136e-04);
+            alpha[(1, 0)] = c64::new(-6.85715170211206176e-02, 3.84191387127843370e-02);
+            alpha[(2, 0)] = c64::new(1.31941232501893646e+00, -1.83524206471348733e-01);
+            alpha[(3, 0)] = c64::new(-8.23826225084751229e+00, -2.79619099675825655e+00);
+            alpha[(4, 0)] = c64::new(1.87859932251120796e+01, 2.02372960757015150e+01);
+            alpha[(5, 0)] = c64::new(-1.17993902113121862e+01, -4.64116662090816021e+01);
+
+            c64::new(1.57207580286922166e-12, 0.)
+        }
         16 => {
             // Defines the complex values for CRAM of order 16
             theta[(0, 0)] = c64::new(-10.843917078696988026, 19.277446167181652284);
@@ -478,42 +491,31 @@ where
             alpha[(5, 0)] = c64::new(-1.4793007113557999718, 1.7686588323782937906);
             alpha[(6, 0)] = c64::new(-62.518392463207918892, -11.19039109428322848);
             alpha[(7, 0)] = c64::new(0.041023136835410021273, -0.15743466173455468191);
-        }
-        _ => panic!("bad order"),
-    }
 
-    let alpha_0_cram: c64 = c64::new(2.1248537104952237488e-16, 0.);
-    CauchyExpm::new(cast_c(theta.as_ref()).as_ref(), cast_c(alpha.as_ref()).as_ref(), cast_c1(alpha_0_cram))
+            c64::new(2.1248537104952237488e-16, 0.)
+        }
+        _ => panic!("bad order: {order} (supported CRAM orders: 8, 12, 16)"),
+    };
+
+    (
+        cast_c(theta.as_ref()),
+        cast_c(alpha.as_ref()),
+        cast_c1(alpha_0_cram),
+    )
 }
 
-/// Generates a contour integral evaluator on a parabolic contour.
-///
-/// Builds a [`CauchyExpm`] whose poles are the points
-///
-/// $$ z(\vartheta) = N \left( 0.1309 - 0.1194 \vartheta^2 + 0.25 i \vartheta \right) $$
-///
-/// evaluated at $\vartheta_j = \pi (2j - 1) / N$ for $j = 1, \ldots, N/2$, where
-/// $N$ is `order`. The weights are $\alpha_j = \frac{i}{N} e^{z_j} z^\prime (\vartheta_j)$
-/// (midpoint rule quadrature) and the offset is zero. Only the $N/2$ points in
-/// the upper half plane are stored.
-///
-/// # Arguments
-///
-/// * `order` - number of quadrature points $N$; must be even
-///
-/// # Returns
-///
-/// A [`CauchyExpm`] evaluator with $N/2$ poles.
-///
-/// # Panics
-///
-/// Panics if `order` is odd.
-pub fn gen_parabolic_expm<T>(order: usize) -> CauchyExpm<T>
+/// Generates the upper-half-plane poles, weights, and offset for a parabolic contour of even `order`.
+pub(crate) fn parabolic_poles_weights<T>(
+    order: usize,
+) -> (Mat<Complex<T>>, Mat<Complex<T>>, Complex<T>)
 where
     T: RealField + Float + Send + Sync,
     Complex<T>: ComplexField<Real = T>,
 {
-    assert!(order % 2 == 0);
+    assert!(
+        order >= 2 && order % 2 == 0,
+        "parabolic order must be a positive even integer"
+    );
     let mut theta: Mat<c64> = Mat::zeros(order / 2, 1);
     let mut theta_out: Mat<c64> = Mat::zeros(order / 2, 1);
     let mut alpha: Mat<c64> = Mat::zeros(order / 2, 1);
@@ -538,7 +540,76 @@ where
     }
 
     let alpha_0_parabolic: c64 = c64::new(0., 0.);
-    CauchyExpm::new(cast_c(theta_out.as_ref()).as_ref(), cast_c(alpha.as_ref()).as_ref(), cast_c1(alpha_0_parabolic))
+    (
+        cast_c(theta_out.as_ref()),
+        cast_c(alpha.as_ref()),
+        cast_c1(alpha_0_parabolic),
+    )
+}
+
+/// Generates a CRAM matrix exponential and phi-function evaluator.
+///
+/// Builds a [`CauchyExpm`] from the poles and weights of the Chebyshev
+/// rational approximation method (CRAM) to the exponential on the negative
+/// real axis. Orders 8 (4 upper-half-plane poles), 12 (6 upper-half-plane
+/// poles), and 16 (8 upper-half-plane poles) are supported. The approximation
+/// is best suited to matrices with spectrum near the negative real axis.
+///
+/// # Arguments
+///
+/// * `order` - order of the CRAM approximation; must be 8, 12, or 16
+///
+/// # Returns
+///
+/// A [`CauchyExpm`] evaluator with the CRAM poles, weights and offset.
+///
+/// # Panics
+///
+/// Panics if `order` is not 8, 12, or 16.
+///
+/// # References
+///
+/// * M. Pusa, "Rational approximations to the matrix exponential in burnup
+///   calculations", Nuclear Science and Engineering 169(2) (2011) 155-167,
+///   doi:10.13182/NSE10-81.
+pub fn gen_cram_expm<T>(order: usize) -> CauchyExpm<T>
+where
+    T: RealField + Float + Send + Sync,
+    Complex<T>: ComplexField<Real = T>,
+{
+    let (theta, alpha, alpha_0) = cram_poles_weights(order);
+    CauchyExpm::new(theta.as_ref(), alpha.as_ref(), alpha_0)
+}
+
+/// Generates a contour integral evaluator on a parabolic contour.
+///
+/// Builds a [`CauchyExpm`] whose poles are the points
+///
+/// $$ z(\vartheta) = N \left( 0.1309 - 0.1194 \vartheta^2 + 0.25 i \vartheta \right) $$
+///
+/// evaluated at $\vartheta_j = \pi (2j - 1) / N$ for $j = 1, \ldots, N/2$, where
+/// $N$ is `order`. The weights are $\alpha_j = \frac{i}{N} e^{z_j} z^\prime (\vartheta_j)$
+/// (midpoint rule quadrature) and the offset is zero. Only the $N/2$ points in
+/// the upper half plane are stored.
+///
+/// # Arguments
+///
+/// * `order` - number of quadrature points $N$; must be positive and even
+///
+/// # Returns
+///
+/// A [`CauchyExpm`] evaluator with $N/2$ poles.
+///
+/// # Panics
+///
+/// Panics if `order` is zero or odd.
+pub fn gen_parabolic_expm<T>(order: usize) -> CauchyExpm<T>
+where
+    T: RealField + Float + Send + Sync,
+    Complex<T>: ComplexField<Real = T>,
+{
+    let (theta, alpha, alpha_0) = parabolic_poles_weights(order);
+    CauchyExpm::new(theta.as_ref(), alpha.as_ref(), alpha_0)
 }
 
 #[cfg(test)]
@@ -733,5 +804,101 @@ mod test_matexp_cauchy {
         cram.apply_prepare(a.as_ref(), 0.1, v0.as_ref(), 0, Par::rayon(3));
         let cached = cram.apply_phi_k(a.as_ref(), 0.1, v0.as_ref(), 1, Par::Seq);
         mat_mat_approx_eq(seq.as_ref(), cached.as_ref(), 1e-12);
+    }
+
+    #[test]
+    fn test_cauchy_phi0_at_nonzero_column_index() {
+        let cram = gen_cram_expm(16);
+        let test_a = _gen_test_a();
+        let dt = 1.0;
+        let v1: Mat<f64> = mat![[1.1e00], [2.1e00], [3.1e00],];
+        let v0: Mat<f64> = mat![[1.0e00], [2.0e-2], [3.0e01],];
+        let vb = vec![v1.as_ref(), v0.as_ref()];
+        let ks = vec![1, 0];
+
+        let expected = phi_ext((Scale(dt) * test_a.as_ref()).as_ref(), 1, Par::Seq) * v1.as_ref()
+            + phi_ext((Scale(dt) * test_a.as_ref()).as_ref(), 0, Par::Seq) * v0.as_ref();
+        let out = cram.apply_phi_k_v(test_a.as_ref(), dt, &vb, &ks, Par::Seq);
+        mat_mat_approx_eq(expected.as_ref(), out.as_ref(), 1e-10);
+    }
+
+    #[test]
+    fn test_cauchy_cram8() {
+        let mut cram8 = gen_cram_expm::<f64>(8);
+        assert_eq!(cram8.order(), 8);
+        let test_a = _gen_test_a();
+        let dt = 1.0;
+        let v0: Mat<f64> = mat![[1.0e00], [2.0e00], [3.0e00],];
+
+        let pade_exp_a = matexp(test_a.as_ref(), dt, Par::Seq);
+        let cram8_exp_a = cram8.matexp_dense_cauchy(test_a.as_ref(), dt, Par::Seq);
+        mat_mat_approx_eq(pade_exp_a.as_ref(), cram8_exp_a.as_ref(), 1e-7);
+
+        cram8.apply_prepare(test_a.as_ref(), dt, v0.as_ref(), 0, Par::Seq);
+        // On test_a (smallest eigenvalue -0.01), dividing the ~1e-8 exp error
+        // by |lambda|^k degrades higher-order phi_k accuracy accordingly.
+        for (k, tol) in [(0, 1e-7), (1, 1e-5), (2, 1e-4)] {
+            let pade_phik_av =
+                phi_ext((Scale(dt) * test_a.as_ref()).as_ref(), k, Par::Seq) * v0.as_ref();
+            let cram8_phik_av = cram8.apply_phi_k(test_a.as_ref(), dt, v0.as_ref(), k, Par::Seq);
+            mat_mat_approx_eq(pade_phik_av.as_ref(), cram8_phik_av.as_ref(), tol);
+        }
+
+        // Away from zero (eigenvalues <= -1), CRAM-8 achieves ~1e-7 across k = 0..=3
+        let well_sep_a: Mat<f64> = mat![
+            [-1.0, 0.0, 0.0],
+            [1.0, -10.0, 0.0],
+            [0.0, 10.0, -100.0],
+        ];
+        cram8.apply_prepare(well_sep_a.as_ref(), dt, v0.as_ref(), 0, Par::Seq);
+        for (k, tol) in [(0, 1e-7), (1, 1e-7), (2, 1e-6), (3, 1e-5)] {
+            let pade_phik_av =
+                phi_ext((Scale(dt) * well_sep_a.as_ref()).as_ref(), k, Par::Seq) * v0.as_ref();
+            let cram8_phik_av =
+                cram8.apply_phi_k(well_sep_a.as_ref(), dt, v0.as_ref(), k, Par::Seq);
+            mat_mat_approx_eq(pade_phik_av.as_ref(), cram8_phik_av.as_ref(), tol);
+        }
+
+        let v1: Mat<f64> = mat![[1.1e00], [2.1e00], [3.1e00],];
+        let v2: Mat<f64> = mat![[1.2e00], [2.2e00], [3.2e00],];
+        let vb = vec![v0.as_ref(), v1.as_ref(), v2.as_ref()];
+        let mut expected = Mat::<f64>::zeros(3, 1);
+        for k in 0..=2 {
+            expected +=
+                phi_ext((Scale(dt) * well_sep_a.as_ref()).as_ref(), k, Par::Seq) * vb[k];
+        }
+        let out = cram8.apply_phi_k_v(well_sep_a.as_ref(), dt, &vb, &vec![0, 1, 2], Par::Seq);
+        mat_mat_approx_eq(expected.as_ref(), out.as_ref(), 1e-6);
+    }
+
+    #[test]
+    fn test_cauchy_cram12() {
+        let mut cram12 = gen_cram_expm::<f64>(12);
+        assert_eq!(cram12.order(), 12);
+        let test_a = _gen_test_a();
+        let dt = 1.0;
+        let v0: Mat<f64> = mat![[1.0e00], [2.0e00], [3.0e00],];
+
+        let pade_exp_a = matexp(test_a.as_ref(), dt, Par::Seq);
+        let cram12_exp_a = cram12.matexp_dense_cauchy(test_a.as_ref(), dt, Par::Seq);
+        mat_mat_approx_eq(pade_exp_a.as_ref(), cram12_exp_a.as_ref(), 1e-11);
+
+        cram12.apply_prepare(test_a.as_ref(), dt, v0.as_ref(), 0, Par::Seq);
+        for (k, tol) in [(0, 1e-11), (1, 1e-9), (2, 1e-7), (3, 1e-5)] {
+            let pade_phik_av =
+                phi_ext((Scale(dt) * test_a.as_ref()).as_ref(), k, Par::Seq) * v0.as_ref();
+            let cram12_phik_av = cram12.apply_phi_k(test_a.as_ref(), dt, v0.as_ref(), k, Par::Seq);
+            mat_mat_approx_eq(pade_phik_av.as_ref(), cram12_phik_av.as_ref(), tol);
+        }
+
+        let v1: Mat<f64> = mat![[1.1e00], [2.1e00], [3.1e00],];
+        let v2: Mat<f64> = mat![[1.2e00], [2.2e00], [3.2e00],];
+        let vb = vec![v0.as_ref(), v1.as_ref(), v2.as_ref()];
+        let mut expected = Mat::<f64>::zeros(3, 1);
+        for k in 0..=2 {
+            expected += phi_ext((Scale(dt) * test_a.as_ref()).as_ref(), k, Par::Seq) * vb[k];
+        }
+        let out = cram12.apply_phi_k_v(test_a.as_ref(), dt, &vb, &vec![0, 1, 2], Par::Seq);
+        mat_mat_approx_eq(expected.as_ref(), out.as_ref(), 1e-7);
     }
 }

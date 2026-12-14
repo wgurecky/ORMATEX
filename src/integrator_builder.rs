@@ -26,8 +26,8 @@
 //! * [`ExponentialIntegratorBuilder`] with [`ExponentialMethod`]: exponential
 //!   time integrators (EPI and exponential Rosenbrock) whose
 //!   $\varphi_k$-function vector products are computed by an
-//!   [`ExponentialEvaluator`] (Krylov, Leja, or Taylor; see [`KrylovOptions`],
-//!   [`LejaOptions`], [`TaylorOptions`]).
+//!   [`ExponentialEvaluator`] (Krylov, Leja, Taylor, or Cauchy; see
+//!   [`KrylovOptions`], [`LejaOptions`], [`TaylorOptions`], [`CauchyOptions`]).
 //!
 //! Each builder validates its options in `build()` and reports problems as an
 //! [`IntegratorBuildError`] instead of panicking. Method names can be parsed from
@@ -53,9 +53,11 @@ use faer::prelude::*;
 
 use crate::ode_traits::IntegrateSys;
 
+pub use crate::matexp_operator_cauchy::{CauchyLinearSolver, CauchySolverOptions};
 pub use exponential::{
-    DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
-    KrylovOptions, LejaDdMethod, LejaOptions, LejaSpectrum, TaylorOptions,
+    CauchyContour, CauchyOptions, DenseExpmMethod, ExponentialEvaluator,
+    ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions, LejaDdMethod, LejaOptions,
+    LejaSpectrum, TaylorOptions,
 };
 pub use explicit::{ExplicitIntegratorBuilder, ExplicitMethod};
 pub use implicit::{ImplicitIntegratorBuilder, ImplicitMethod};

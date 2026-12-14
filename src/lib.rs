@@ -33,6 +33,7 @@
 //! | [`matexp_pade`] | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
 //! | [`matexp_taylor`] | Taylor series | small dense matrices, real or complex |
 //! | [`matexp_cauchy`] | Contour integral (CRAM, parabolic contour) via partial fractions | real dense matrices with spectrum near the negative real axis |
+//! | [`matexp_operator_cauchy`] | Matrix-free contour integral (CRAM, parabolic contour) with complex GMRES / BiCGSTAB | large sparse or matrix-free operators with spectrum near the negative real axis |
 //! | [`matexp_krylov`] | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
 //! | [`matexp_leja`] | Leja interpolation with divided differences | large sparse or matrix-free operators |
 //!
@@ -173,6 +174,7 @@ pub mod mat_utils;
 pub mod matexp_cauchy;
 pub mod matexp_krylov;
 pub mod matexp_leja;
+pub mod matexp_operator_cauchy;
 pub mod matexp_pade;
 pub mod matexp_taylor;
 pub mod matexp_traits;

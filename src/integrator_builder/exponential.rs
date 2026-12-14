@@ -16,8 +16,8 @@
 //! Builder for exponential time integrators and their phi-function evaluators.
 //!
 //! Provides [`ExponentialMethod`] (EPI and exponential Rosenbrock schemes),
-//! the evaluator options [`KrylovOptions`], [`LejaOptions`] and
-//! [`TaylorOptions`] (selected through [`ExponentialEvaluator`]), and
+//! the evaluator options [`KrylovOptions`], [`LejaOptions`], [`TaylorOptions`],
+//! and [`CauchyOptions`] (selected through [`ExponentialEvaluator`]), and
 //! [`ExponentialIntegratorBuilder`], which validates the configuration and
 //! constructs a boxed [`crate::ode_epirk::EpirkIntegrator`] or
 //! [`crate::ode_exprb::ExprbIntegrator`].
@@ -49,8 +49,11 @@
 //! * Caliari, M., Cassini, F., Zivcovich, F. BAMPHI: matrix-free and
 //!   transpose-free action of linear combinations of phi-functions from
 //!   exponential integrators. J. Comput. Appl. Math. 423 (2023) 114973.
+use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
+use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use faer::Par;
 
@@ -59,11 +62,16 @@ use crate::matexp_krylov::KrylovExpm;
 use crate::matexp_leja::{
     LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints,
 };
+use crate::matexp_operator_cauchy::{
+    self, CauchyLinearSolver, CauchySolverOptions, ComplexPrecond, ComplexPrecondBuilder,
+    OperatorCauchyExpm,
+};
 use crate::matexp_pade::PadeExpm;
 use crate::matexp_taylor::{TaylorExpm, TaylorBandedExpm};
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use crate::ode_epirk::EpirkIntegrator;
 use crate::ode_exprb::ExprbIntegrator;
+use crate::ode_sys::StepError;
 
 use crate::integrator_builder::{
     nonnegative_f64, positive_f64, BuiltIntegrator, IntegratorBuildError,
@@ -163,8 +171,17 @@ pub enum DenseExpmMethod {
     /// Pade approximation with scaling and squaring (up to 12 squarings).
     /// Name: `pade`.
     Pade,
+    /// Contour integral rational approximation, CRAM of order 8
+    /// (Chebyshev rational approximation method, 4 upper-half-plane poles).
+    /// Name: `cram_8`.
+    Cram8,
+    /// Contour integral rational approximation, CRAM of order 12
+    /// (Chebyshev rational approximation method, 6 upper-half-plane poles).
+    /// Name: `cram_12`.
+    Cram12,
     /// Contour integral rational approximation, CRAM of order 16
-    /// (Chebyshev rational approximation method). Names: `cram`, `cram_16`.
+    /// (Chebyshev rational approximation method, 8 upper-half-plane poles).
+    /// Names: `cram`, `cram_16`.
     Cram16,
     /// Contour integral rational approximation on a parabolic contour of
     /// order 24. Name: `parabolic`.
@@ -185,6 +202,8 @@ impl FromStr for DenseExpmMethod {
             "pade" => Ok(Self::Pade),
             "taylor" => Ok(Self::Taylor),
             "taylorb" => Ok(Self::TaylorB),
+            "cram_8" => Ok(Self::Cram8),
+            "cram_12" => Ok(Self::Cram12),
             "cram" | "cram_16" => Ok(Self::Cram16),
             "parabolic" => Ok(Self::Parabolic),
             _ => Err(IntegratorBuildError::new(format!(
@@ -370,6 +389,8 @@ impl KrylovOptions {
             DenseExpmMethod::Taylor => Box::new(TaylorExpm::new(16)),
             DenseExpmMethod::TaylorB => Box::new(TaylorBandedExpm::new(16, 1, self.iom-1)),
             DenseExpmMethod::Pade => Box::new(PadeExpm::new(12)),
+            DenseExpmMethod::Cram8 => Box::new(matexp_cauchy::gen_cram_expm(8)),
+            DenseExpmMethod::Cram12 => Box::new(matexp_cauchy::gen_cram_expm(12)),
             DenseExpmMethod::Cram16 => Box::new(matexp_cauchy::gen_cram_expm(16)),
             DenseExpmMethod::Parabolic => Box::new(matexp_cauchy::gen_parabolic_expm(24)),
         };
@@ -897,6 +918,229 @@ impl TaylorOptions {
     }
 }
 
+/// Contour family (poles and weights) used by [`CauchyOptions`].
+///
+/// Default: [`Self::Cram16`]. The names accepted by `FromStr` (case insensitive)
+/// are `"cram_8"` for CRAM of order 8, `"cram_12"` for CRAM of order 12,
+/// `"cram"` / `"cram_16"` for CRAM of order 16, and `"parabolic"` for a
+/// parabolic contour of order 24.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CauchyContour {
+    /// Chebyshev rational approximation method of order 8 (4 upper-half-plane
+    /// poles). Half the linear solves of [`Self::Cram16`] with roughly $10^{-8}$
+    /// accuracy on the negative real axis.
+    Cram8,
+    /// Chebyshev rational approximation method of order 12 (6 upper-half-plane
+    /// poles), achieving roughly $10^{-12}$ accuracy on the negative real axis.
+    Cram12,
+    /// Chebyshev rational approximation method of order 16 (8 upper-half-plane
+    /// poles). Best suited to operators with spectrum near the negative real axis.
+    Cram16,
+    /// Midpoint quadrature on a parabolic contour of the given positive even
+    /// order $N$ ($N/2$ upper-half-plane poles).
+    Parabolic(usize),
+}
+
+impl Default for CauchyContour {
+    fn default() -> Self {
+        Self::Cram16
+    }
+}
+
+impl FromStr for CauchyContour {
+    type Err = IntegratorBuildError;
+
+    fn from_str(contour: &str) -> Result<Self, Self::Err> {
+        match contour.to_ascii_lowercase().as_str() {
+            "cram_8" => Ok(Self::Cram8),
+            "cram_12" => Ok(Self::Cram12),
+            "cram" | "cram_16" => Ok(Self::Cram16),
+            "parabolic" => Ok(Self::Parabolic(24)),
+            _ => Err(IntegratorBuildError::new(format!(
+                "unsupported Cauchy contour: {contour}"
+            ))),
+        }
+    }
+}
+
+/// Options for the matrix-free Cauchy contour integral (partial fraction)
+/// phi-function evaluator ([`OperatorCauchyExpm`]).
+///
+/// Evaluates $\sum_j \varphi_{k_j}(h A) v_j$ by solving one complex shifted
+/// linear system $(h A - \theta_i I) x_i = b_i$ per upper-half-plane pole
+/// $\theta_i$ using complex GMRES, restarted GMRES, or BiCGSTAB.
+///
+/// Complex right preconditioners can be provided either by implementing
+/// [`crate::ode_sys::OdeSys::fprecond_complex`] (recommended for ODE/PDE
+/// systems) or by attaching an evaluator-level [`ComplexPrecondBuilder`] here
+/// via [`Self::with_precond_builder`] or [`Self::with_precond_fn`].
+///
+/// Options are validated when the integrator is built; see
+/// [`ExponentialIntegratorBuilder::build`].
+#[derive(Clone)]
+pub struct CauchyOptions {
+    contour: CauchyContour,
+    solver_options: CauchySolverOptions,
+    precond_builder: Option<Arc<dyn ComplexPrecondBuilder<f64>>>,
+}
+
+impl fmt::Debug for CauchyOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CauchyOptions")
+            .field("contour", &self.contour)
+            .field("solver_options", &self.solver_options)
+            .field("has_precond_builder", &self.precond_builder.is_some())
+            .finish()
+    }
+}
+
+impl Default for CauchyOptions {
+    fn default() -> Self {
+        Self {
+            contour: CauchyContour::default(),
+            solver_options: CauchySolverOptions::default(),
+            precond_builder: None,
+        }
+    }
+}
+
+impl CauchyOptions {
+    /// Set the contour (pole/weight family). Default: [`CauchyContour::Cram16`].
+    pub fn with_contour(mut self, contour: CauchyContour) -> Self {
+        self.contour = contour;
+        self
+    }
+
+    /// Set the full iterative complex linear solver options.
+    pub fn with_solver_options(mut self, solver_options: CauchySolverOptions) -> Self {
+        self.solver_options = solver_options;
+        self
+    }
+
+    /// Set the iterative complex linear solver algorithm.
+    ///
+    /// Default: [`CauchyLinearSolver::Gmres`].
+    pub fn with_solver(mut self, solver: CauchyLinearSolver) -> Self {
+        self.solver_options.solver = solver;
+        self
+    }
+
+    /// Set the relative residual tolerance for the complex pole solves.
+    ///
+    /// Default: `1e-12`.
+    pub fn with_rtol(mut self, rtol: f64) -> Self {
+        self.solver_options.rtol = rtol;
+        self
+    }
+
+    /// Set the absolute residual tolerance for the complex pole solves.
+    ///
+    /// Default: `0.0`.
+    pub fn with_atol(mut self, atol: f64) -> Self {
+        self.solver_options.atol = atol;
+        self
+    }
+
+    /// Set the maximum iterations per pole solve (used by `Gmres` and `BiCgStab`).
+    ///
+    /// Default: `500`.
+    pub fn with_max_iters(mut self, max_iters: usize) -> Self {
+        self.solver_options.max_iters = max_iters;
+        self
+    }
+
+    /// Set the `faer` parallelism inside each individual pole solve.
+    ///
+    /// Default: `Par::Seq`.
+    pub fn with_solve_par(mut self, solve_par: Par) -> Self {
+        self.solver_options.solve_par = solve_par;
+        self
+    }
+
+    /// Enable or disable rayon parallelism across poles.
+    ///
+    /// Default: `true`.
+    pub fn with_pole_parallel(mut self, pole_parallel: bool) -> Self {
+        self.solver_options.pole_parallel = pole_parallel;
+        self
+    }
+
+    /// Attach an evaluator-level [`ComplexPrecondBuilder`] used whenever
+    /// [`crate::ode_sys::OdeSys::fprecond_complex`] does not supply
+    /// preconditioners.
+    pub fn with_precond_builder<B>(mut self, builder: B) -> Self
+    where
+        B: ComplexPrecondBuilder<f64> + 'static,
+    {
+        self.precond_builder = Some(Arc::new(builder));
+        self
+    }
+
+    /// Attach a shared `Arc<dyn ComplexPrecondBuilder<f64>>`.
+    pub fn with_shared_precond_builder(
+        mut self,
+        builder: Arc<dyn ComplexPrecondBuilder<f64>>,
+    ) -> Self {
+        self.precond_builder = Some(builder);
+        self
+    }
+
+    /// Attach a per-pole complex preconditioner factory closure.
+    pub fn with_precond_fn<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(
+                &dyn LinOp<f64>,
+                Option<MatRef<'_, f64>>,
+                f64,
+                c64,
+            ) -> Result<Option<ComplexPrecond<f64>>, StepError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.precond_builder = Some(matexp_operator_cauchy::fn_precond_builder(factory));
+        self
+    }
+
+    /// Validate the Cauchy contour and solver options.
+    fn validate(&self) -> Result<(), IntegratorBuildError> {
+        self.solver_options
+            .validate()
+            .map_err(IntegratorBuildError::new)?;
+        if let CauchyContour::Parabolic(order) = self.contour {
+            if order < 2 || order % 2 != 0 {
+                return Err(IntegratorBuildError::new(
+                    "Cauchy parabolic contour order must be a positive even integer",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the options and construct the [`OperatorCauchyExpm`] evaluator.
+    fn evaluator(&self) -> Result<OperatorCauchyExpm<f64>, IntegratorBuildError> {
+        self.validate()?;
+        let mut eval = match self.contour {
+            CauchyContour::Cram8 => {
+                matexp_operator_cauchy::gen_cram_operator_expm(8, self.solver_options)
+            }
+            CauchyContour::Cram12 => {
+                matexp_operator_cauchy::gen_cram_operator_expm(12, self.solver_options)
+            }
+            CauchyContour::Cram16 => {
+                matexp_operator_cauchy::gen_cram_operator_expm(16, self.solver_options)
+            }
+            CauchyContour::Parabolic(order) => {
+                matexp_operator_cauchy::gen_parabolic_operator_expm(order, self.solver_options)
+            }
+        };
+        if let Some(builder) = &self.precond_builder {
+            eval.set_precond_builder(Some(Arc::clone(builder)));
+        }
+        Ok(eval)
+    }
+}
+
 /// Choice of phi-function vector product evaluator for exponential integrators.
 ///
 /// Default: `Krylov` with default [`KrylovOptions`].
@@ -908,6 +1152,8 @@ pub enum ExponentialEvaluator {
     Leja(LejaOptions),
     /// Truncated Taylor series.
     Taylor(TaylorOptions),
+    /// Contour integral (Cauchy / partial fraction) rational approximation.
+    Cauchy(CauchyOptions),
 }
 
 impl Default for ExponentialEvaluator {
@@ -1004,6 +1250,15 @@ impl ExponentialIntegratorBuilder {
         self.with_evaluator(ExponentialEvaluator::Taylor(options))
     }
 
+    /// Use the matrix-free Cauchy contour integral evaluator with the given options.
+    ///
+    /// # Arguments
+    ///
+    /// * `options` - Cauchy evaluator options
+    pub fn with_cauchy(self, options: CauchyOptions) -> Self {
+        self.with_evaluator(ExponentialEvaluator::Cauchy(options))
+    }
+
     /// Validate the configuration and construct the integrator.
     ///
     /// # Returns
@@ -1024,7 +1279,9 @@ impl ExponentialIntegratorBuilder {
     ///   `a > b` or `c < 0`, or (adaptive spectrum) `spec_tol` is not finite
     ///   and non-negative or `safety_factor` is not finite and positive, or
     /// * for a Taylor evaluator: `tol` is not finite and positive, `m` is 0,
-    ///   or the bounds `a`, `b`, `c` are not finite, `a > b` or `c < 0`.
+    ///   or the bounds `a`, `b`, `c` are not finite, `a > b` or `c < 0`, or
+    /// * for a Cauchy evaluator: tolerances are invalid, an iteration limit is
+    ///   zero, or a parabolic contour order is zero or odd.
     pub fn build(&self) -> Result<BuiltIntegrator, IntegratorBuildError> {
         if !self.tol_fdt.is_finite() {
             return Err(IntegratorBuildError::new("tol_fdt must be finite"));
@@ -1036,6 +1293,7 @@ impl ExponentialIntegratorBuilder {
             }
             ExponentialEvaluator::Leja(options) => self.build_with(options.evaluator()?),
             ExponentialEvaluator::Taylor(options) => self.build_with(options.evaluator()?),
+            ExponentialEvaluator::Cauchy(options) => self.build_with(options.evaluator()?),
         }
     }
 
@@ -1091,17 +1349,56 @@ mod tests {
             ExponentialEvaluator::Krylov(
                 KrylovOptions::default().with_m(6).with_max_dim(20),
             ),
+            ExponentialEvaluator::Krylov(
+                KrylovOptions::default()
+                    .with_dense_method(DenseExpmMethod::Cram8)
+                    .with_m(6)
+                    .with_max_dim(20),
+            ),
+            ExponentialEvaluator::Krylov(
+                KrylovOptions::default()
+                    .with_dense_method(DenseExpmMethod::Cram12)
+                    .with_m(6)
+                    .with_max_dim(20),
+            ),
             ExponentialEvaluator::Leja(
                 LejaOptions::default().with_m(6).with_spectrum(LejaSpectrum::static_bounds(
                     -10.0, 0.0, 0.0,
                 )),
             ),
             ExponentialEvaluator::Taylor(TaylorOptions::default().with_m(6)),
+            ExponentialEvaluator::Cauchy(CauchyOptions::default()),
+            ExponentialEvaluator::Cauchy(
+                CauchyOptions::default().with_contour(CauchyContour::Cram8),
+            ),
+            ExponentialEvaluator::Cauchy(
+                CauchyOptions::default().with_contour(CauchyContour::Cram12),
+            ),
+            ExponentialEvaluator::Cauchy(
+                CauchyOptions::default().with_contour(CauchyContour::Parabolic(24)),
+            ),
         ] {
             ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
                 .with_evaluator(evaluator)
                 .build()
                 .unwrap();
+        }
+
+        // Step every exponential method with the Cauchy builder helper (CRAM-16, CRAM-12, CRAM-8)
+        for contour in [
+            CauchyContour::Cram16,
+            CauchyContour::Cram12,
+            CauchyContour::Cram8,
+        ] {
+            for method in methods {
+                let mut solver = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), method)
+                    .with_cauchy(CauchyOptions::default().with_contour(contour).with_rtol(1e-10))
+                    .build()
+                    .unwrap();
+                let step = solver.step(&sys, 0.01).unwrap();
+                solver.accept_step(step);
+                assert_eq!(solver.time(), 0.01);
+            }
         }
     }
 
@@ -1125,6 +1422,24 @@ mod tests {
         .with_krylov(KrylovOptions::default().with_iom(0))
         .build()
         .is_err());
+        // Cauchy rejects odd/zero parabolic order, zero max_iters, and bad tolerances
+        for bad_cauchy in [
+            CauchyOptions::default().with_contour(CauchyContour::Parabolic(0)),
+            CauchyOptions::default().with_contour(CauchyContour::Parabolic(15)),
+            CauchyOptions::default().with_max_iters(0),
+            CauchyOptions::default().with_rtol(0.0).with_atol(0.0),
+            CauchyOptions::default().with_solver(CauchyLinearSolver::RestartedGmres {
+                max_iter_inner: 0,
+                max_iter_outer: 10,
+            }),
+        ] {
+            assert!(
+                ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
+                    .with_cauchy(bad_cauchy)
+                    .build()
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1170,6 +1485,65 @@ mod tests {
     fn parses_exponential_and_evaluator_names() {
         assert_eq!(ExponentialMethod::from_str("exprb3"), Ok(ExponentialMethod::Exprb3));
         assert_eq!(DenseExpmMethod::from_str("cram"), Ok(DenseExpmMethod::Cram16));
+        assert_eq!(DenseExpmMethod::from_str("cram_8"), Ok(DenseExpmMethod::Cram8));
+        assert_eq!(DenseExpmMethod::from_str("cram_12"), Ok(DenseExpmMethod::Cram12));
+        assert_eq!(DenseExpmMethod::from_str("cram_16"), Ok(DenseExpmMethod::Cram16));
         assert_eq!(LejaDdMethod::from_str("dd_taylor"), Ok(LejaDdMethod::Taylor));
+        assert_eq!(CauchyContour::from_str("cram"), Ok(CauchyContour::Cram16));
+        assert_eq!(CauchyContour::from_str("cram_8"), Ok(CauchyContour::Cram8));
+        assert_eq!(CauchyContour::from_str("cram_12"), Ok(CauchyContour::Cram12));
+        assert_eq!(CauchyContour::from_str("cram_16"), Ok(CauchyContour::Cram16));
+        assert_eq!(
+            CauchyContour::from_str("parabolic"),
+            Ok(CauchyContour::Parabolic(24))
+        );
+        assert!(CauchyContour::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn cauchy_builder_fallback_preconditioner_works_without_odesys_hook() {
+        use crate::matexp_operator_cauchy::ProbedDiagonalPrecondBuilder;
+        use crate::ode_sys::OdeSys;
+
+        struct DiagonalOnlySys {
+            rates: Col<f64>,
+        }
+
+        impl<'a> OdeSys<'a> for DiagonalOnlySys {
+            fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+                Mat::from_fn(x.nrows(), 1, |i, _| -self.rates[i] * x[(i, 0)])
+            }
+            fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+                Box::new(self.rates.map(|r| -*r).into_diagonal())
+            }
+        }
+
+        let sys = DiagonalOnlySys {
+            rates: faer::col![1.0, 1.0e4, 1.0e6],
+        };
+        let y0 = faer::mat![[1.0_f64], [2.0], [3.0]];
+        let dt = 0.1;
+
+        // Without preconditioning, 1 GMRES iteration fails cleanly as StepError
+        let mut unpre = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
+            .with_cauchy(CauchyOptions::default().with_max_iters(1))
+            .build()
+            .unwrap();
+        assert!(unpre.step(&sys, dt).is_err());
+
+        // With CauchyOptions::with_precond_builder fallback, 1 GMRES iteration succeeds
+        let mut pre = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
+            .with_cauchy(
+                CauchyOptions::default()
+                    .with_max_iters(1)
+                    .with_precond_builder(ProbedDiagonalPrecondBuilder::new()),
+            )
+            .build()
+            .unwrap();
+        let step = pre.step(&sys, dt).unwrap();
+        for i in 0..3 {
+            let exact = (-dt * sys.rates[i]).exp() * y0[(i, 0)];
+            assert!((step.y[(i, 0)] - exact).abs() < 1e-10);
+        }
     }
 }
