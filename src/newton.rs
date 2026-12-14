@@ -26,7 +26,7 @@
 //!   of approaches and applications", J. Comput. Phys. 193(2) (2004) 357-397,
 //!   doi:10.1016/j.jcp.2003.08.010
 use crate::ode_sys::{OdeSys, ShiftedLinOp, StepError};
-use faer::matrix_free::LinOp;
+use faer::matrix_free::{LinOp, Precond};
 use faer::prelude::*;
 use faer_gmres::gmres;
 
@@ -61,9 +61,11 @@ pub struct NewtonOptions {
     /// Relative step size at or below which an unconverged solve reports stagnation
     /// (default: `f64::EPSILON`). Uses infinity norms; zero only detects an unchanged state.
     pub step_tol: f64,
-    /// Absolute tolerance on the GMRES residual 2-norm (default: `0`).
+    /// Absolute tolerance on the GMRES residual 2-norm (default: `0`). Applies
+    /// to the true linear residual even with right preconditioning.
     pub linear_atol: f64,
     /// GMRES tolerance relative to the right-hand side 2-norm (default: `1e-8`).
+    /// Applies to the true linear residual even with right preconditioning.
     pub linear_rtol: f64,
     /// Maximum accepted Newton updates (default: `50`). Zero checks only the initial state.
     pub max_iters: usize,
@@ -141,6 +143,60 @@ fn newton_error(error_code: usize, msg: impl Into<String>) -> StepError {
     }
 }
 
+/// Solve a Newton or mass-matrix linear system with right-preconditioned GMRES.
+pub(crate) fn solve_linear_system(
+    operator: &impl LinOp<f64>,
+    rhs: MatRef<'_, f64>,
+    mut solution: MatMut<'_, f64>,
+    preconditioner: Option<&dyn Precond<f64>>,
+    options: &NewtonOptions,
+) -> Result<(f64, usize), StepError> {
+    let n = rhs.nrows();
+    if rhs.ncols() != 1
+        || solution.shape() != rhs.shape()
+        || operator.nrows() != n
+        || operator.ncols() != n
+    {
+        return Err(newton_error(
+            INVALID_INPUT,
+            "linear system requires a square operator and a matching column vector",
+        ));
+    }
+    if let Some(p) = preconditioner {
+        if p.nrows() != n || p.ncols() != n {
+            return Err(newton_error(
+                INVALID_INPUT,
+                format!(
+                    "preconditioner has shape {}x{}; expected {n}x{n}",
+                    p.nrows(),
+                    p.ncols()
+                ),
+            ));
+        }
+    }
+
+    let (residual_norm, iterations) = gmres(
+        operator,
+        rhs,
+        solution.as_mut(),
+        options.max_linear_iters,
+        options.linear_rtol,
+        options.linear_atol,
+        None,
+        preconditioner,
+        faer::get_global_parallelism(),
+    )
+    .map_err(|err| newton_error(LINEAR_FAILURE, err.to_string()))?;
+    if !residual_norm.is_finite() || !solution.as_ref().is_all_finite() {
+        return Err(newton_error(
+            NONFINITE_VALUE,
+            "non-finite linear solve result",
+        ));
+    }
+
+    Ok((residual_norm, iterations))
+}
+
 /// Solves $G(x) = 0$ with Newton-Krylov and a user-supplied linearization.
 ///
 /// GMRES solves $J a = G(x)$ for the Newton correction $a$. The full step is
@@ -159,18 +215,31 @@ fn newton_error(error_code: usize, msg: impl Into<String>) -> StepError {
 /// * `x0` - initial guess, an $n \times 1$ column
 /// * `gf` - residual function, `gf(t, x)` returns $G(x)$ with the same shape as `x`
 /// * `gf_jac` - linearization, `gf_jac(t, x)` returns the operator $J$ at $x$
+/// * `gf_precond` - optional factory for a right preconditioner that approximates
+///   applying $J^{-1}$. Called at most once per Newton iteration, before GMRES.
+///   The factory can return `Ok(None)` for any iterate. See [`OdeSys::fprecond`]
+///   for the operator contract.
 /// * `options` - tolerances, iteration limits and optional backtracking
+///
+/// With right preconditioning, GMRES minimizes and checks the true linear
+/// residual $\Vert G(x) - Ja\Vert_2 \le \max(\mathrm{linear\_atol},
+/// \mathrm{linear\_rtol}\Vert G(x)\Vert_2)$ directly. Nonlinear convergence
+/// and backtracking use the original nonlinear residual.
 ///
 /// # Errors
 ///
 /// Returns a [`StepError`] for iteration limit (1), linear solve failure (2),
 /// exhausted backtracking (3), stagnation (4), invalid input (5), or a
-/// non-finite state, residual or correction (6).
+/// non-finite state, residual or correction (6). Preconditioner setup errors
+/// are propagated to the caller.
 pub fn jac_newton<'jac>(
     t: f64,
     x0: MatRef<'_, f64>,
     gf: &dyn Fn(f64, MatRef<f64>) -> Mat<f64>,
     gf_jac: &dyn Fn(f64, MatRef<f64>) -> ShiftedLinOp<'jac>,
+    gf_precond: Option<
+        &dyn Fn(f64, MatRef<f64>) -> Result<Option<Box<dyn Precond<f64> + 'jac>>, StepError>,
+    >,
     options: &NewtonOptions,
 ) -> Result<Mat<f64>, StepError> {
     options
@@ -219,36 +288,25 @@ pub fn jac_newton<'jac>(
 
     let mut a = Mat::zeros(x.nrows(), 1);
     for iteration in 1..=options.max_iters {
-        let jac = gf_jac(t, x.as_ref());
-        if jac.nrows() != x.nrows() || jac.ncols() != x.nrows() {
-            return Err(newton_error(
-                INVALID_INPUT,
-                "Newton linearization shape does not match the state",
-            ));
-        }
-        a.fill(0.0);
-        let (lin_err, lin_iters) = gmres(
-            jac,
-            residual.as_ref(),
-            a.as_mut(),
-            options.max_linear_iters,
-            options.linear_rtol,
-            options.linear_atol,
-            None,
-            faer::get_global_parallelism(),
-        )
-        .map_err(|err| {
-            newton_error(
-                LINEAR_FAILURE,
-                format!("Newton iteration {iteration}: {err}"),
+        let (lin_err, lin_iters) = {
+            let jac = gf_jac(t, x.as_ref());
+            let preconditioner = match gf_precond {
+                Some(make_preconditioner) => make_preconditioner(t, x.as_ref())?,
+                None => None,
+            };
+            a.fill(0.0);
+            solve_linear_system(
+                &jac,
+                residual.as_ref(),
+                a.as_mut(),
+                preconditioner.as_deref(),
+                options,
             )
-        })?;
-        if !lin_err.is_finite() || !a.as_ref().is_all_finite() {
-            return Err(newton_error(
-                NONFINITE_VALUE,
-                format!("Newton iteration {iteration}: non-finite linear solve result"),
-            ));
-        }
+            .map_err(|mut err| {
+                err.msg = format!("Newton iteration {iteration}: {err}");
+                err
+            })?
+        };
 
         let mut alpha = 1.0;
         let mut backtracks = 0;
@@ -331,6 +389,7 @@ pub fn jac_newton<'jac>(
 /// Solves $W a = f(t, x)$ for the correction, where $W = \gamma M + s J$
 /// comes from [`OdeSys::fjac_shifted`]. With $s = 1$ and $\gamma = 0$ this is
 /// the standard Newton direction for $f(t, x) = 0$.
+/// Uses [`OdeSys::fprecond`] with the same `scale` and `gamma` as $W$.
 ///
 /// Convergence and backtracking are based on $f(t, x)$, as in [`jac_newton`].
 /// A shifted or scaled $W$ can produce a direction that does not decrease this
@@ -363,6 +422,7 @@ pub fn jac_newton_sys<'a>(
         x0,
         &|t, x| sys.frhs(t, x),
         &|t, x| sys.fjac_shifted(t, x, scale, Some(gamma)),
+        Some(&|t, x| sys.fprecond(t, x, scale, Some(gamma))),
         options,
     )
 }
@@ -396,6 +456,7 @@ mod tests {
             x0.as_ref(),
             &residual,
             &|_, _| unreachable!(),
+            Some(&|_, _| unreachable!("no preconditioner for a converged initial guess")),
             &options,
         )
         .unwrap();
@@ -409,6 +470,7 @@ mod tests {
             x0.as_ref(),
             &residual,
             &|_, _| scalar_jac(1.0),
+            None,
             &options,
         )
         .unwrap();
@@ -438,6 +500,7 @@ mod tests {
         let invalid_trials = Cell::new(0);
         let residual_calls = Cell::new(0);
         let linearizations = Cell::new(0);
+        let preconditioners = Cell::new(0);
         let residual = |_: f64, x: MatRef<'_, f64>| {
             let value = x[(0, 0)].sqrt() - 1.0;
             if !value.is_finite() {
@@ -450,13 +513,27 @@ mod tests {
             linearizations.set(linearizations.get() + 1);
             scalar_jac(0.5 / x[(0, 0)].sqrt())
         };
+        let preconditioner =
+            |_: f64, x: MatRef<'_, f64>| -> Result<Option<Box<dyn Precond<f64>>>, StepError> {
+                preconditioners.set(preconditioners.get() + 1);
+                Ok(Some(Box::new(faer::mat![[2.0 * x[(0, 0)].sqrt()]])))
+            };
         let options = NewtonOptions {
             line_search: Some(BacktrackingOptions::default()),
             ..NewtonOptions::default()
         };
-        let solution = jac_newton(0.0, x0.as_ref(), &residual, &jac, &options).unwrap();
+        let solution = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &jac,
+            Some(&preconditioner),
+            &options,
+        )
+        .unwrap();
         assert!((solution[(0, 0)].sqrt() - 1.0).abs() <= options.residual_atol);
         assert_eq!(invalid_trials.get(), 1);
+        assert_eq!(preconditioners.get(), linearizations.get());
         assert_eq!(
             residual_calls.get(),
             1 + invalid_trials.get() + linearizations.get()
@@ -489,6 +566,7 @@ mod tests {
             x0.as_ref(),
             &residual,
             &|_, _| scalar_jac(0.0),
+            None,
             &options,
         )
         .unwrap_err();
@@ -500,6 +578,7 @@ mod tests {
             x0.as_ref(),
             &residual,
             &|_, _| scalar_jac(1e20),
+            None,
             &options,
         )
         .unwrap_err();
@@ -520,10 +599,176 @@ mod tests {
             x0.as_ref(),
             &|_, x| x.to_owned(),
             &|_, _| scalar_jac(2.0),
+            None,
             &options,
         )
         .unwrap();
         assert_eq!(solution[(0, 0)], 50.0);
+    }
+
+    #[test]
+    fn diagonal_preconditioning_solves_with_smaller_gmres_budget() {
+        let x0 = faer::mat![[0.0], [0.0]];
+        let residual =
+            |_: f64, x: MatRef<'_, f64>| faer::mat![[x[(0, 0)] - 1.0], [1024.0 * x[(1, 0)] - 1.0]];
+        let jac = |t: f64, _: MatRef<'_, f64>| {
+            ShiftedLinOp::new(
+                t,
+                Box::new(faer::col![1.0, 1024.0].into_diagonal()),
+                1.0,
+                None,
+                None,
+            )
+        };
+        let preconditioner =
+            |_: f64, _: MatRef<'_, f64>| -> Result<Option<Box<dyn Precond<f64>>>, StepError> {
+                Ok(Some(Box::new(
+                    faer::col![1.0, 1.0 / 1024.0].into_diagonal(),
+                )))
+            };
+        let options = NewtonOptions {
+            max_iters: 1,
+            max_linear_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let err = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &jac,
+            Some(&|_, _| Ok(None)),
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, LINEAR_FAILURE);
+
+        let preconditioned = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &jac,
+            Some(&preconditioner),
+            &options,
+        )
+        .unwrap();
+        let full_budget = NewtonOptions {
+            max_linear_iters: 2,
+            ..options
+        };
+        let unpreconditioned =
+            jac_newton(0.0, x0.as_ref(), &residual, &jac, None, &full_budget).unwrap();
+        assert!((preconditioned.as_ref() - unpreconditioned.as_ref()).norm_l2() < 1e-12);
+    }
+
+    #[test]
+    fn returns_preconditioner_setup_errors_and_rejects_wrong_shape() {
+        let x0 = faer::mat![[0.0]];
+        let residual = |_: f64, _: MatRef<'_, f64>| faer::mat![[1.0]];
+        let jac = |_: f64, _: MatRef<'_, f64>| scalar_jac(1.0);
+        let options = NewtonOptions::default();
+        let failed_setup = |_: f64, _: MatRef<'_, f64>| {
+            Err(StepError {
+                error_code: 42,
+                msg: "preconditioner setup failed".into(),
+            })
+        };
+        let err = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &jac,
+            Some(&failed_setup),
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, 42);
+        assert_eq!(err.msg, "preconditioner setup failed");
+
+        let wrong_shape =
+            |_: f64, _: MatRef<'_, f64>| -> Result<Option<Box<dyn Precond<f64>>>, StepError> {
+                Ok(Some(Box::new(faer::matrix_free::IdentityPrecond {
+                    dim: 2,
+                })))
+            };
+        let err = jac_newton(
+            0.0,
+            x0.as_ref(),
+            &residual,
+            &jac,
+            Some(&wrong_shape),
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, INVALID_INPUT);
+        assert!(
+            err.msg
+                .contains("preconditioner has shape 2x2; expected 1x1")
+        );
+    }
+
+    #[test]
+    fn right_preconditioning_tracks_true_residual() {
+        let identity = faer::matrix_free::IdentityPrecond { dim: 2 };
+        let rhs = faer::mat![[1.0], [1.0]];
+
+        // Singular preconditioner hits Arnoldi breakdown instead of falsely converging.
+        let singular = faer::col![1.0, 0.0].into_diagonal();
+        let options = NewtonOptions {
+            max_linear_iters: 5,
+            ..NewtonOptions::default()
+        };
+        let mut solution = Mat::zeros(2, 1);
+        let err = solve_linear_system(
+            &identity,
+            rhs.as_ref(),
+            solution.as_mut(),
+            Some(&singular),
+            &options,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, LINEAR_FAILURE);
+        assert!(err.msg.contains("broke down"));
+
+        // Badly scaled preconditioner (M_R^{-1} = diag(1, 1e-9) on A = diag(1, 1e6)):
+        // under left preconditioning this would falsely converge in 1 iteration because
+        // ||M_L^{-1} r|| ~ 1e-9 < rtol * ||M_L^{-1} b||. With right preconditioning,
+        // GMRES tracks the true residual ||b - A x||, rejects 1 iteration, and
+        // converges to the exact solution in 2 iterations.
+        let scaled_op = faer::col![1.0, 1e6].into_diagonal();
+        let badly_scaled = faer::col![1.0, 1e-9].into_diagonal();
+        let expected = faer::mat![[1.0], [1e-6]];
+        let one_iter = NewtonOptions {
+            max_linear_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let mut solution = Mat::zeros(2, 1);
+        let err = solve_linear_system(
+            &scaled_op,
+            rhs.as_ref(),
+            solution.as_mut(),
+            Some(&badly_scaled),
+            &one_iter,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code, LINEAR_FAILURE);
+        assert!(err.msg.contains("GMRES"));
+
+        let two_iters = NewtonOptions {
+            max_linear_iters: 2,
+            ..NewtonOptions::default()
+        };
+        let mut solution = Mat::zeros(2, 1);
+        let (res_norm, iters) = solve_linear_system(
+            &scaled_op,
+            rhs.as_ref(),
+            solution.as_mut(),
+            Some(&badly_scaled),
+            &two_iters,
+        )
+        .unwrap();
+        assert_eq!(iters, 2);
+        assert!(res_norm <= two_iters.linear_rtol * rhs.norm_l2());
+        assert!((solution.as_ref() - expected.as_ref()).norm_l2() < 1e-12);
     }
 
     struct AffineSys;
