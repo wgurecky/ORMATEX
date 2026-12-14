@@ -26,6 +26,8 @@
 //!
 //! Both integrators implement [`crate::ode_traits::IntegrateSys`], use fixed step
 //! sizes and provide no embedded error estimate.
+//! They use [`OdeSys::fprecond`] when the system supplies a preconditioner for
+//! a Newton linear solve or an explicit-stage mass solve.
 //!
 //! # Mass matrices
 //!
@@ -72,14 +74,13 @@
 //! * Hairer, E. and Wanner, G., "Solving Ordinary Differential Equations II:
 //!   Stiff and Differential-Algebraic Problems", 2nd ed., Springer Series in
 //!   Computational Mathematics 14, Springer, 1996
-use crate::newton::{NewtonOptions, jac_newton};
+use crate::newton::{NewtonOptions, jac_newton, solve_linear_system};
 use crate::ode_sys::*;
 use crate::ode_traits::IntegrateSys;
 use crate::tableau_implicit::ImplicitBT;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::matrix_free::LinOp;
+use faer::matrix_free::{LinOp, Precond};
 use faer::prelude::*;
-use faer_gmres::gmres;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 
@@ -124,22 +125,13 @@ impl<'m> LinOp<f64> for MassRef<'m> {
 fn solve_mass(
     mass: &dyn LinOp<f64>,
     f: MatRef<'_, f64>,
+    preconditioner: Option<&dyn Precond<f64>>,
     options: &NewtonOptions,
 ) -> Result<Mat<f64>, StepError> {
     let mut k = Mat::zeros(f.nrows(), f.ncols());
-    gmres(
-        MassRef(mass),
-        f,
-        k.as_mut(),
-        options.max_linear_iters,
-        options.linear_rtol,
-        options.linear_atol,
-        None,
-        faer::get_global_parallelism(),
-    )
-    .map_err(|err| StepError {
-        error_code: 2,
-        msg: format!("mass matrix solve failed: {err}"),
+    solve_linear_system(&MassRef(mass), f, k.as_mut(), preconditioner, options).map_err(|mut err| {
+        err.msg = format!("mass matrix solve failed: {err}");
+        err
     })?;
     Ok(k)
 }
@@ -202,7 +194,10 @@ fn dirk_step<'jac>(
             let f_i = sys.frhs(t_i, y_expl.as_ref());
             match &mass {
                 None => f_i,
-                Some(m) => solve_mass(m.as_ref(), f_i.as_ref(), options)?,
+                Some(m) => {
+                    let preconditioner = sys.fprecond(t_i, y_expl.as_ref(), 0.0, Some(1.0))?;
+                    solve_mass(m.as_ref(), f_i.as_ref(), preconditioner.as_deref(), options)?
+                }
             }
         } else {
             print!("Implicit stage: {} ", i + 1);
@@ -228,7 +223,14 @@ fn dirk_step<'jac>(
                 &|t_arg, y_i| sys.fjac_shifted(t_arg, y_i, scale_ii, Some(1.0));
 
             // Newton initial guess = y_expl (explicit accumulation for this stage).
-            let y_i = jac_newton(t_i, y_expl.as_ref(), gfn, gfn_jac, options)?;
+            let y_i = jac_newton(
+                t_i,
+                y_expl.as_ref(),
+                gfn,
+                gfn_jac,
+                Some(&|t_arg, y_i| sys.fprecond(t_arg, y_i, scale_ii, Some(1.0))),
+                options,
+            )?;
 
             // Stage derivative k_i = M^{-1} f(t_i, y_i). With a mass matrix this is
             // obtained from the stage equation without solving with M:
@@ -440,7 +442,14 @@ impl<'a> BdfIntegrator<'a> {
         let gfn_jac: &dyn for<'c> Fn(f64, MatRef<'c, f64>) -> ShiftedLinOp<'b> =
             &|t_arg, y| sys.fjac_shifted(t_arg, y, scale, Some(1.0));
 
-        let y_new = jac_newton(t + dt, y0, gfn, gfn_jac, &self.newton_options)?;
+        let y_new = jac_newton(
+            t + dt,
+            y0,
+            gfn,
+            gfn_jac,
+            Some(&|t_arg, y| sys.fprecond(t_arg, y, scale, Some(1.0))),
+            &self.newton_options,
+        )?;
         Ok(StepResult::new(t + dt, dt, y_new, None))
     }
 }
@@ -498,9 +507,11 @@ impl<'a> IntegrateSys<'a> for BdfIntegrator<'a> {
 #[cfg(test)]
 mod test_implicit {
     use super::*;
-    use crate::newton::BacktrackingOptions;
+    use crate::integrator_builder::{ImplicitIntegratorBuilder, ImplicitMethod};
+    use crate::newton::{BacktrackingOptions, jac_newton_sys};
     use crate::ode_rk::RkIntegrator;
     use crate::test_common::*;
+    use std::sync::Mutex;
 
     /// Test parameters: Lotka-Volterra y0=[5,4], 10 steps * dt=0.01, tf=0.1
     const DT: f64 = 0.01;
@@ -513,6 +524,150 @@ mod test_implicit {
             linear_rtol: 1e-12,
             ..NewtonOptions::default()
         }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PreconditionerRequest {
+        time: f64,
+        state: [f64; 2],
+        scale: f64,
+        gamma: Option<f64>,
+    }
+
+    #[derive(Default)]
+    struct DiagonalMassSys {
+        requests: Mutex<Vec<PreconditionerRequest>>,
+    }
+
+    impl<'a> OdeSys<'a> for DiagonalMassSys {
+        fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+            faer::mat![[-2.0 * x[(0, 0)]], [-32.0 * x[(1, 0)]]]
+        }
+
+        fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+            Box::new(faer::col![-2.0, -32.0].into_diagonal())
+        }
+
+        fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+            Some(Box::new(faer::col![2.0, 8.0].into_diagonal()))
+        }
+
+        fn fprecond(
+            &'a self,
+            time: f64,
+            x: MatRef<'_, f64>,
+            scale: f64,
+            gamma: Option<f64>,
+        ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
+            self.requests.lock().unwrap().push(PreconditionerRequest {
+                time,
+                state: [x[(0, 0)], x[(1, 0)]],
+                scale,
+                gamma,
+            });
+            let gamma = gamma.unwrap_or(0.0);
+            let inverse_diagonal = faer::col![
+                (2.0 * gamma - 2.0 * scale).recip(),
+                (8.0 * gamma - 32.0 * scale).recip(),
+            ];
+            Ok(Some(Box::new(inverse_diagonal.into_diagonal())))
+        }
+    }
+
+    #[test]
+    fn dirk_preconditions_explicit_mass_and_implicit_stage_solves() {
+        let sys = DiagonalMassSys::default();
+        let x0 = faer::mat![[1.0], [1.0]];
+        let options = NewtonOptions {
+            max_linear_iters: 1,
+            max_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let mut solver =
+            ImplicitIntegratorBuilder::new(2.0, x0.as_ref(), ImplicitMethod::CrankNicolson)
+                .with_newton_options(options)
+                .build()
+                .unwrap();
+        let step = solver.step(&sys, 0.25).unwrap();
+        assert!((step.y[(0, 0)] - 7.0 / 9.0).abs() < 1e-12);
+        assert!((step.y[(1, 0)] - 1.0 / 3.0).abs() < 1e-12);
+
+        let requests = sys.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0],
+            PreconditionerRequest {
+                time: 2.0,
+                state: [1.0, 1.0],
+                scale: 0.0,
+                gamma: Some(1.0),
+            }
+        );
+        assert_eq!(requests[1].time, 2.25);
+        assert_eq!(requests[1].scale, -0.125);
+        assert_eq!(requests[1].gamma, Some(1.0));
+        assert!((requests[1].state[0] - 0.875).abs() < 1e-12);
+        assert!((requests[1].state[1] - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bdf2_preconditions_bootstrap_and_multistep_solves() {
+        let sys = DiagonalMassSys::default();
+        let x0 = faer::mat![[1.0], [1.0]];
+        let options = NewtonOptions {
+            max_linear_iters: 1,
+            max_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let dt = 0.25;
+        let mut solver = BdfIntegrator::new(2.0, x0.as_ref(), 2, options);
+        let first = solver.step(&sys, dt).unwrap();
+        assert!((first.y[(0, 0)] - 0.8).abs() < 1e-12);
+        assert!((first.y[(1, 0)] - 0.5).abs() < 1e-12);
+        let first_state = [first.y[(0, 0)], first.y[(1, 0)]];
+        solver.accept_step(first);
+        let second = solver.step(&sys, dt).unwrap();
+        assert!((second.y[(0, 0)] - 22.0 / 35.0).abs() < 1e-12);
+        assert!((second.y[(1, 0)] - 0.2).abs() < 1e-12);
+        assert_eq!(
+            *sys.requests.lock().unwrap(),
+            [
+                PreconditionerRequest {
+                    time: 2.25,
+                    state: [1.0, 1.0],
+                    scale: -dt,
+                    gamma: Some(1.0),
+                },
+                PreconditionerRequest {
+                    time: 2.5,
+                    state: first_state,
+                    scale: -(2.0 / 3.0) * dt,
+                    gamma: Some(1.0),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ode_newton_requests_preconditioner_for_its_operator() {
+        let sys = DiagonalMassSys::default();
+        let x0 = faer::mat![[1.0], [1.0]];
+        let options = NewtonOptions {
+            max_linear_iters: 1,
+            max_iters: 1,
+            ..NewtonOptions::default()
+        };
+        let solution = jac_newton_sys(2.0, 1.0, 0.0, x0.as_ref(), &sys, &options).unwrap();
+        assert!(solution.norm_l2() < 1e-12);
+        assert_eq!(
+            *sys.requests.lock().unwrap(),
+            [PreconditionerRequest {
+                time: 2.0,
+                state: [1.0, 1.0],
+                scale: 1.0,
+                gamma: Some(0.0),
+            }]
+        );
     }
 
     /// Convenience stepper used with `dyn IntegrateSys` (for integrators that

@@ -38,7 +38,7 @@
 use crate::mat_utils::forward_difference_jvp;
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
-use faer::matrix_free::LinOp;
+use faer::matrix_free::{LinOp, Precond};
 use faer::prelude::*;
 use reborrow::ReborrowMut;
 use std::{error::Error, fmt};
@@ -851,6 +851,8 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
 /// * [`OdeSys::fmass`] returns the mass matrix $M$. Default: none (identity).
 /// * [`OdeSys::fjac_shifted`] returns the operator $\gamma M + s J$ used by
 ///   implicit integrators. Default: built from `fjac` and `fmass`.
+/// * [`OdeSys::fprecond`] optionally supplies a right preconditioner for that
+///   operator or for an explicit-stage mass solve. Default: no preconditioner.
 ///
 /// The implicit integrators support a mass matrix; the explicit and exponential
 /// integrators ignore it and integrate $y^\prime = f(t, y)$. See [`OdeSys::fmass`].
@@ -974,6 +976,65 @@ pub trait OdeSys<'a>: Sync + Send {
         gamma: Option<f64>,
     ) -> ShiftedLinOp<'a> {
         ShiftedLinOp::new(self.fjac(t, x), scale, gamma, self.fmass(t))
+    }
+
+    /// Optionally construct a right preconditioner at $(t, x)$ for
+    /// $W = \gamma M + s J(t, x)$, with the same `scale` and `gamma` as
+    /// [`Self::fjac_shifted`]. The mass matrix defaults to the identity, and
+    /// `gamma = None` omits the shift. An explicit stage in a DIRK integrator
+    /// with a mass matrix requests `scale = 0.0` and `gamma = Some(1.0)` for $M$.
+    ///
+    /// Return `Ok(None)` to solve without preconditioning. A returned
+    /// [`Precond`] must be square, match the state dimension, and apply a fixed,
+    /// nonsingular approximation of $W^{-1}$ throughout one GMRES solve. It may
+    /// borrow the system; any data it needs from `x` must be owned. Setup is
+    /// requested once per Newton linear solve or explicit-stage mass solve.
+    ///
+    /// # Errors
+    ///
+    /// Return a [`StepError`] if preconditioner setup fails.
+    ///
+    /// # Example
+    ///
+    /// Jacobi preconditioning for a diagonal decay system, with $M = I$:
+    ///
+    /// ```
+    /// use faer::matrix_free::{LinOp, Precond};
+    /// use faer::prelude::*;
+    /// use ormatex::ode_sys::{OdeSys, StepError};
+    ///
+    /// struct Decay { rates: Col<f64> }
+    ///
+    /// impl<'a> OdeSys<'a> for Decay {
+    ///     fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
+    ///         Mat::from_fn(x.nrows(), 1, |i, _| -self.rates[i] * x[(i, 0)])
+    ///     }
+    ///
+    ///     fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+    ///         Box::new(self.rates.map(|rate| -*rate).into_diagonal())
+    ///     }
+    ///
+    ///     fn fprecond(
+    ///         &'a self, _t: f64, _x: MatRef<'_, f64>, scale: f64, gamma: Option<f64>,
+    ///     ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
+    ///         let inverse_diagonal = self.rates.map(|rate| {
+    ///             (gamma.unwrap_or(0.0) - scale * rate).recip()
+    ///         });
+    ///         if inverse_diagonal.as_ref().iter().any(|value| !value.is_finite() || *value == 0.0) {
+    ///             return Err(StepError { error_code: 2, msg: "invalid Jacobi diagonal".into() });
+    ///         }
+    ///         Ok(Some(Box::new(inverse_diagonal.into_diagonal())))
+    ///     }
+    /// }
+    /// ```
+    fn fprecond<'b>(
+        &'a self,
+        _t: f64,
+        _x: MatRef<'b, f64>,
+        _scale: f64,
+        _gamma: Option<f64>,
+    ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
+        Ok(None)
     }
 }
 
