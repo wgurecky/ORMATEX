@@ -87,28 +87,22 @@ assert!((e[(0, 1)] - 0.5 * (e1 - e3)).abs() < 1e-12);
 ## Example: exponential time integrator
 
 Integrate the linear system `y' = A y` with the second order EPI2 method, using a
-Krylov evaluator for the phi-function products. A system supplies its right hand
-side `f(t, y)` and a Jacobian operator (here a finite difference Jacobian from
-`get_fd_jac`).
+Krylov evaluator for the phi-function products. The system supplies `f(t, y)`.
+Override `OdeSys::fjac` for an analytic Jacobian instead of finite differences.
 
 ```rust
-use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use ormatex::integrator_builder::{
     ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
 };
-use ormatex::ode_sys::{get_fd_jac, OdeSys};
+use ormatex::ode_sys::OdeSys;
 
 /// y0' = -y0,  y1' = y0 - 2 y1
 struct LinearSys;
 
-impl<'a> OdeSys<'a> for LinearSys {
+impl OdeSys for LinearSys {
     fn frhs(&self, _t: f64, y: MatRef<f64>) -> Mat<f64> {
         faer::mat![[-y[(0, 0)]], [y[(0, 0)] - 2.0 * y[(1, 0)]]]
-    }
-
-    fn fjac<'b>(&'a self, t: f64, y: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-        Box::new(get_fd_jac(self, t, y))
     }
 }
 
@@ -140,6 +134,101 @@ Other exponential methods and evaluators are selected the same way, for example
 programs are in the
 [`examples/`](https://github.com/ORNL/ORMATEX/tree/main/examples) directory of
 the repository.
+
+## Implicit solver configuration
+
+DIRK and BDF use Newton iteration with unpreconditioned GMRES by default.
+The implicit builder owns the solver configuration and is consumed by `build()`.
+For the `LinearSys` above, backward Euler with `dt = 0.1` has Newton matrix
+`I - 0.1 J`. Its inverse diagonal gives a fixed Jacobi preconditioner:
+
+```rust
+use ormatex::integrator_builder::{ImplicitIntegratorBuilder, ImplicitMethod};
+use ormatex::linear_solver::FixedPrecond;
+
+let pc = FixedPrecond(faer::col![1.0 / 1.1, 1.0 / 1.2].into_diagonal());
+let mut solver = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf1)
+    .with_precond(pc)
+    .build().unwrap();
+let step = solver.step(&sys, 0.1).unwrap();
+solver.accept_step(step);
+
+// Remove the provider without changing the selected linear solver.
+solver.set_precond(None).unwrap();
+```
+
+`build()` returns a `BuiltImplicitIntegrator<'a>`. You can call `set_precond` or
+`set_lin_solver` between steps without losing the accepted solution or BDF history.
+`set_lin_solver` installs a complete backend, including its own preconditioner.
+`set_precond` only changes the current backend's provider. Custom solvers that
+do not support external providers return an error rather than switching to GMRES.
+
+For state-dependent preconditioning, implement `PreconditionerProvider::prepare`.
+The provider can reuse factors between solves and returns a borrowed inverse action
+that stays fixed during one GMRES solve. `LinearSystem::w_op` applies the shifted
+operator `W = shift.mass * M + shift.jacobian * J`. The system also supplies the
+signed coefficients, time, state, and solve kind. Explicit stages
+with a mass matrix request a mass solve. Use `reset_ic` when switching problems to
+invalidate caches.
+
+For a Krylov method whose workspace does not grow with the iteration budget,
+select faer's BiCGSTAB. The implicit builder accepts `with_lin_solver` and
+`with_precond` in either order. It installs the provider last, overriding any
+provider configured directly on the backend.
+
+```rust
+use ormatex::linear_solver::BicgstabSolver;
+
+let inverse = faer::col![1.0 / 1.1, 1.0 / 1.2].into_diagonal();
+let mut solver = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf1)
+    .with_lin_solver(BicgstabSolver::default())
+    .with_precond(FixedPrecond(&inverse))
+    .build().unwrap();
+```
+
+Use `BicgstabSolver::default()` alone for an unpreconditioned solve. Python callers
+can pass `lin_solver="bicgstab"` to `integrate` for implicit `_rs` methods
+(`"gmres"` is the default). Set `tol_lin_abs` (default `0.0`) and `tol_lin_rel`
+(default `1e-8`) to control the linear residual target
+`max(tol_lin_abs, tol_lin_rel * ||rhs||_2)`. The older `tol_lin` keyword is used
+only when `tol_lin_rel` is absent. `tol_nlin` controls Newton convergence separately.
+Both built-in solvers and custom `LinearSolver<'a>` implementations handle Newton
+and mass solves; tolerances and iteration limits are in `NewtonOptions::linear`.
+
+### Borrowing discretization data
+
+A provider may borrow a mesh or discretization while owning its numerical factors.
+For example, in a SEMMOA-style model, `RadSystem2D<'a>` and `RadBlockJacobi<'a>`
+can both store `problem: &'a SEMProblem<2, QuadMesh>`. An application method
+`sys.block_jacobi_precond()` returns the provider by value. The problem must
+outlive the solver, but the `LinearSystem<'_>` state is only borrowed during setup.
+For a mass-normalized RHS `-M^-1 F`, use the diagonal of `-M^-1 F_y` and the
+identity shift. The [borrowed provider test](../tests/test_solver_configuration.rs)
+shows a complete example, including BDF2's change of shift after startup.
+
+### Runtime statistics
+
+Implicit and exponential builders return steppers with typed `solver_stats()`
+snapshots. On concrete types import `IntegrateImplicitSys` or `IntegrateExponentialSys`.
+
+```rust
+let stats = solver.solver_stats();
+stats.print();                  // also available as format!("{stats}")
+solver.reset_solver_stats();    // keep the state, history and cached factors
+```
+
+`ImplicitSolverStats` records Newton, residual, linear solver, preconditioner and
+mass-solve work. A setup request can reuse cached factors. Iterations and W-vector
+products come from `LinearSolveStats`; failures without statistics add neither.
+`ExponentialSolverStats` records direct RHS and Jacobian evaluations,
+Jacobian-vector products from evaluator iteration counts and nonlinear remainders, and
+top-level phi actions. Both include wall time and distinguish attempts, accepted
+steps and step errors. Discarded proposals still count as work. `reset_ic` resets
+the trajectory and solver caches; only `reset_solver_stats` clears the counters.
+
+For a shared stepping loop, store `BuiltIntegrator<'a>` and call
+`print_solver_stats()` or `reset_solver_stats()` through the common interface.
+The Python wrapper accepts `print_stats=True` for an end-of-run summary.
 
 ## References
 

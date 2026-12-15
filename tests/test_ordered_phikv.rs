@@ -4,6 +4,7 @@ use ormatex::matexp_cauchy::gen_cram_expm;
 use ormatex::matexp_krylov::KrylovExpm;
 use ormatex::matexp_leja::{LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints};
 use ormatex::matexp_pade::PadeExpm;
+use ormatex::matexp_taylor::TaylorBandedExpm;
 use ormatex::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use ormatex::ode_sys::DynRefExtendedLinOp;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -97,6 +98,12 @@ fn arbitrary_orders_match_dense_reference() {
                 krylov.set_max_substeps(substeps);
                 let actual = krylov.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
                 assert!((actual - reference.as_ref()).norm_max() < 1e-9, "Krylov ks={ks:?}, tau={tau}, substeps={substeps}");
+                let mut banded = KrylovExpm::new(
+                    Box::new(TaylorBandedExpm::new(16, 1, 1)), 12, 30, 1e-12, Some(2),
+                );
+                banded.set_max_substeps(substeps);
+                let actual = banded.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+                assert!((actual - reference.as_ref()).norm_max() < 1e-9, "Banded Krylov ks={ks:?}, tau={tau}, substeps={substeps}");
                 for reuse in [false, true] {
                     let mut eval = leja(reuse, substeps);
                     eval.apply_prepare(&ext, tau, &vb, &ks, Par::Seq);
@@ -127,20 +134,45 @@ fn cauchy_handles_reordered_and_repeated_zero_orders() {
 
 #[test]
 fn leja_refreshes_scale_and_substep_prefix() {
+    use faer::dyn_stack::{MemStack, StackReq};
+    use faer::matrix_free::LinOp;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct Counted<'a>(&'a Mat<f64>, AtomicUsize);
+
+    impl LinOp<f64> for Counted<'_> {
+        fn nrows(&self) -> usize { self.0.nrows() }
+        fn ncols(&self) -> usize { self.0.ncols() }
+        fn apply_scratch(&self, cols: usize, par: Par) -> StackReq {
+            self.0.apply_scratch(cols, par)
+        }
+        fn apply(&self, out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.apply(out, rhs, par, stack);
+        }
+        fn conj_apply(&self, out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+            self.apply(out, rhs, par, stack);
+        }
+    }
+
     let a = matrix();
     let v0 = Mat::from_fn(12, 1, |i, _| (i as f64 / 3.0).sin());
     let v3 = Mat::from_fn(12, 1, |i, _| (i as f64 / 4.0).cos());
     let vb = [v0.as_ref(), v3.as_ref()];
     let ks = [0, 3];
     let dt = 0.7;
-    let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
     let pade = PadeExpm::new(12);
     for reuse in [false, true] {
+        let counted = Counted(&a, AtomicUsize::new(0));
+        let ext = DynRefExtendedLinOp::new(dt, &counted, &vb, &ks);
         let mut eval = leja(reuse, 0);
         eval.apply_prepare(&ext, 0.8, &vb, &ks, Par::Seq);
+        assert_eq!(eval.operator_products(), counted.1.load(Ordering::Relaxed));
         for (tau, substeps) in [(0.8_f64, 0), (0.8, 3), (0.8, 0), (0.35, 2), (0.0, 2), (0.6, 2), (-0.4, 2)] {
             eval.set_max_substeps(substeps);
             let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+            assert_eq!(eval.operator_products(), counted.1.load(Ordering::Relaxed));
             let expected = if tau == 0.0 {
                 v0.clone()
             } else {

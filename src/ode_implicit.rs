@@ -17,7 +17,7 @@
 //! Implicit time integrators.
 //!
 //! Provides implicit integrators for $y^\prime  = f(t, y)$ that solve a nonlinear system
-//! in each step with a Jacobian-free Newton-Krylov method (see [`crate::newton`]):
+//! in each step with Newton iteration (matrix-free GMRES by default; see [`crate::newton`]):
 //!
 //! * [`DirkIntegrator`] - generic DIRK / SDIRK / ESDIRK methods defined by an
 //!   [`ImplicitBT`] Butcher tableau (implicit Euler, Crank-Nicolson, SDIRK).
@@ -26,8 +26,8 @@
 //!
 //! Both integrators implement [`crate::ode_traits::IntegrateSys`], use fixed step
 //! sizes and provide no embedded error estimate.
-//! They use [`OdeSys::fprecond`] when the system supplies a preconditioner for
-//! a Newton linear solve or an explicit-stage mass solve.
+//! Use [`IntegrateImplicitSys`] or [`crate::integrator_builder::ImplicitIntegratorBuilder`]
+//! to select the linear solver for Newton corrections and explicit-stage mass solves.
 //!
 //! # Mass matrices
 //!
@@ -47,7 +47,7 @@
 //!
 //! $$ W = M - \Delta t \thinspace a_{ii} J, $$
 //!
-//! which is provided by [`OdeSys::fjac_shifted`] with $\gamma = 1$ and
+//! which is provided by [`ShiftedLinOp`] with $\gamma = 1$ and
 //! $s = -\Delta t \thinspace a_{ii}$. The stage derivative of an implicit stage is
 //! recovered as $k_i = (Y_i - Y_{expl}) / (\Delta t \thinspace a_{ii})$, so no solve with
 //! $M$ is needed. BDF2 solves
@@ -57,7 +57,7 @@
 //! Notes and limitations:
 //!
 //! * An explicit stage ($a_{ii} = 0$, for example the first stage of
-//!   Crank-Nicolson) needs $k = M^{-1} f$, which is computed with GMRES (using
+//!   Crank-Nicolson) needs $k = M^{-1} f$, which uses the linear backend (with
 //!   the linear tolerances and iteration limit of the integrator). Such methods
 //!   therefore require a nonsingular $M$. BDF1, BDF2 and the SDIRK methods have
 //!   only implicit stages and work with singular $M$.
@@ -74,66 +74,84 @@
 //! * Hairer, E. and Wanner, G., "Solving Ordinary Differential Equations II:
 //!   Stiff and Differential-Algebraic Problems", 2nd ed., Springer Series in
 //!   Computational Mathematics 14, Springer, 1996
-use crate::newton::{NewtonOptions, jac_newton, solve_linear_system};
+use crate::linear_solver::{LinearSolveKind, LinearSolver, LinearSystem, PreconditionerProvider};
+use crate::newton::{NewtonOptions, NewtonSolver};
 use crate::ode_sys::*;
 use crate::ode_traits::IntegrateSys;
+pub use crate::solver_stats::ImplicitSolverStats;
 use crate::tableau_implicit::ImplicitBT;
-use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::matrix_free::{LinOp, Precond};
+use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 
-/// Compute the product $M v$ of a mass matrix operator with a matrix `v`.
-fn apply_mass(mass: &dyn LinOp<f64>, v: MatRef<'_, f64>) -> Mat<f64> {
-    let par = faer::get_global_parallelism();
-    let mut out = Mat::zeros(mass.nrows(), v.ncols());
-    let mut buf = MemBuffer::new(mass.apply_scratch(v.ncols(), par));
-    mass.apply(out.as_mut(), v, par, MemStack::new(&mut buf));
-    out
+/// Linear solver configuration for DIRK and BDF, including steppers returned
+/// by [`crate::integrator_builder::ImplicitIntegratorBuilder::build`].
+/// `'a` is the lifetime of borrowed solver data, e.g. a discretization. Changes
+/// preserve accepted state, BDF history and statistics. Call `reset_ic` when
+/// switching problems and replace any provider tied to the old discretization.
+pub trait IntegrateImplicitSys<'a>: IntegrateSys {
+    /// Access the solver shared by all stages and time steps.
+    fn newton_solver(&mut self) -> &mut NewtonSolver<'a>;
+
+    /// Snapshot of work since construction or the last statistics reset.
+    fn solver_stats(&self) -> ImplicitSolverStats;
+
+    /// Replace the current linear solver and its caches.
+    fn set_lin_solver(&mut self, solver: Box<dyn LinearSolver<'a> + 'a>) {
+        self.newton_solver().set_lin_solver(solver);
+    }
+
+    /// Replace or remove the preconditioner on the current backend. Returns
+    /// an error if the backend does not support external preconditioning.
+    fn set_precond(
+        &mut self,
+        provider: Option<Box<dyn PreconditionerProvider + 'a>>,
+    ) -> Result<(), StepError> {
+        self.newton_solver().set_precond(provider)
+    }
+
+    /// Select a linear solver, including any backend-specific preconditioning.
+    fn with_lin_solver(mut self, solver: impl LinearSolver<'a> + 'a) -> Self
+    where
+        Self: Sized,
+    {
+        self.set_lin_solver(Box::new(solver));
+        self
+    }
+
+    /// Configure the selected backend. On concrete steppers select the solver first.
+    fn with_precond(mut self, provider: impl PreconditionerProvider + 'a) -> Result<Self, StepError>
+    where
+        Self: Sized,
+    {
+        self.set_precond(Some(Box::new(provider)))?;
+        Ok(self)
+    }
 }
 
-/// Sized wrapper of a `&dyn LinOp`, so that it can be passed to GMRES.
-struct MassRef<'m>(&'m dyn LinOp<f64>);
-
-impl<'m> std::fmt::Debug for MassRef<'m> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MassRef")
-    }
-}
-
-impl<'m> LinOp<f64> for MassRef<'m> {
-    fn apply_scratch(&self, rhs_ncols: usize, par: faer::Par) -> faer::dyn_stack::StackReq {
-        self.0.apply_scratch(rhs_ncols, par)
-    }
-    fn nrows(&self) -> usize {
-        self.0.nrows()
-    }
-    fn ncols(&self) -> usize {
-        self.0.ncols()
-    }
-    fn apply(&self, out: MatMut<'_, f64>, rhs: MatRef<'_, f64>, par: faer::Par, stack: &mut MemStack) {
-        self.0.apply(out, rhs, par, stack)
-    }
-    fn conj_apply(&self, out: MatMut<'_, f64>, rhs: MatRef<'_, f64>, par: faer::Par, stack: &mut MemStack) {
-        self.0.conj_apply(out, rhs, par, stack)
-    }
-}
-
-/// Solve $M k = f$ for $k$ with GMRES. Used to obtain the stage derivative
-/// $k = M^{-1} f$ of an explicit stage when a mass matrix is present.
-fn solve_mass(
-    mass: &dyn LinOp<f64>,
-    f: MatRef<'_, f64>,
-    preconditioner: Option<&dyn Precond<f64>>,
-    options: &NewtonOptions,
+/// DIRK and BDF both solve `M (y - base) - dt_a f(t, y) = 0`.
+fn solve_stage(
+    newton: &mut NewtonSolver<'_>,
+    sys: &dyn OdeSys,
+    t: f64,
+    base: MatRef<'_, f64>,
+    guess: MatRef<'_, f64>,
+    dt_a: f64,
+    mass: Option<&dyn LinOp<f64>>,
 ) -> Result<Mat<f64>, StepError> {
-    let mut k = Mat::zeros(f.nrows(), f.ncols());
-    solve_linear_system(&MassRef(mass), f, k.as_mut(), preconditioner, options).map_err(|mut err| {
-        err.msg = format!("mass matrix solve failed: {err}");
-        err
-    })?;
-    Ok(k)
+    newton.solve(
+        t,
+        guess,
+        |t, y| {
+            let dy = y - base;
+            let m_dy = match mass {
+                Some(m) => apply_linop(m, dy.as_ref()),
+                None => dy,
+            };
+            m_dy - Scale(dt_a) * sys.frhs(t, y)
+        },
+        |t, y| ShiftedLinOp::new(sys.fjac(t, y), mass, Shift::implicit(dt_a)),
+    )
 }
 
 /// Advance `y' = f(t,y)` by one step `dt` using the implicit Butcher tableau `bt`.
@@ -149,7 +167,7 @@ fn solve_mass(
 /// 3. Implicit stage. (`a[i][i] != 0`):
 ///    Solve  `g(y_i) = y_i - y_expl - dt*a[i][i]*f(t_i, y_i) = 0`
 ///    using Newton-Krylov, starting from `y_expl`, with Jacobian
-///    `I - dt*a[i][i]*J_f == fjac_shifted(t_i, y_i, -dt*a[i][i], gamma=1)`.
+///    `I - dt*a[i][i]*J_f`.
 ///    Then `k[i] = f(t_i, y_i)`.
 ///
 /// Finally `y_{n+1} = y0 + dt * \sum_i b[i] * k[i]`.
@@ -160,17 +178,14 @@ fn solve_mass(
 /// $M (y_i - y_{expl}) - \Delta t \thinspace a_{ii} f(t_i, y_i) = 0$ with Newton matrix
 /// $M - \Delta t \thinspace a_{ii} J$, and the stage derivative is
 /// `k[i] = (y_i - y_expl) / (dt*a_ii)`. Explicit stages use `k[i] = M^{-1} f`
-/// computed with GMRES. See the module documentation.
-///
-/// Lifetime `'jac` is the lifetime of the ODE system (governs `ShiftedLinOp`).
-/// `y0` may have any lifetime shorter than `'jac`; it is cloned on entry.
-fn dirk_step<'jac>(
-    sys: &'jac dyn OdeSys<'jac>,
+/// computed with the same linear backend. See the module documentation.
+fn dirk_step(
+    sys: &dyn OdeSys,
     t: f64,
     y0: MatRef<'_, f64>,
     dt: f64,
     bt: &ImplicitBT,
-    options: &NewtonOptions,
+    newton: &mut NewtonSolver<'_>,
 ) -> Result<StepResult<f64, Mat<f64>>, StepError> {
     let s = bt.s;
     // Stage derivatives k[i] = f(t + c[i]*dt, y_i)
@@ -195,43 +210,37 @@ fn dirk_step<'jac>(
             match &mass {
                 None => f_i,
                 Some(m) => {
-                    let preconditioner = sys.fprecond(t_i, y_expl.as_ref(), 0.0, Some(1.0))?;
-                    solve_mass(m.as_ref(), f_i.as_ref(), preconditioner.as_deref(), options)?
+                    let lin_sys = LinearSystem {
+                        w_op: m.as_ref(),
+                        t: t_i,
+                        x: y_expl.as_ref(),
+                        shift: Shift::MASS,
+                        kind: LinearSolveKind::Mass,
+                    };
+                    let mut derivative = Mat::zeros(f_i.nrows(), 1);
+                    newton
+                        .solve_linear(lin_sys, f_i.as_ref(), derivative.as_mut())
+                        .map_err(|mut err| {
+                            err.msg = format!("mass matrix solve failed: {err}");
+                            err
+                        })?;
+                    derivative
                 }
             }
         } else {
-            print!("Implicit stage: {} ", i + 1);
+            log::debug!("Implicit stage: {}", i + 1);
             // Implicit stage
             // Solve  g(y_i) = M (y_i - y_expl) - dt*a_ii*f(t_i, y_i) = 0
             // dg/dy_i = M - dt*a_ii * J_f(t_i, y_i)
-            //         == fjac_shifted(t_i, y_i, scale=-dt*a_ii, gamma=1.0)
-            let scale_ii = -dt * a_ii;
-
-            // HRTB on the input MatRef so `jac_newton` can call the closure
-            // with its internal iteration variable.
-            let gfn: &dyn for<'c> Fn(f64, MatRef<'c, f64>) -> Mat<f64> = &|t_arg, y_i| {
-                let dy = y_i.as_ref() - y_expl.as_ref();
-                let m_dy = match &mass {
-                    None => dy,
-                    Some(m) => apply_mass(m.as_ref(), dy.as_ref()),
-                };
-                m_dy - faer::Scale(dt * a_ii) * sys.frhs(t_arg, y_i)
-            };
-
-            // Return lifetime is 'jac (tied to `sys`), independent of input 'c.
-            let gfn_jac: &dyn for<'c> Fn(f64, MatRef<'c, f64>) -> ShiftedLinOp<'jac> =
-                &|t_arg, y_i| sys.fjac_shifted(t_arg, y_i, scale_ii, Some(1.0));
-
-            // Newton initial guess = y_expl (explicit accumulation for this stage).
-            let y_i = jac_newton(
+            let y_i = solve_stage(
+                newton,
+                sys,
                 t_i,
                 y_expl.as_ref(),
-                gfn,
-                gfn_jac,
-                Some(&|t_arg, y_i| sys.fprecond(t_arg, y_i, scale_ii, Some(1.0))),
-                options,
+                y_expl.as_ref(),
+                dt * a_ii,
+                mass.as_deref(),
             )?;
-
             // Stage derivative k_i = M^{-1} f(t_i, y_i). With a mass matrix this is
             // obtained from the stage equation without solving with M:
             // k_i = (y_i - y_expl) / (dt*a_ii)
@@ -266,8 +275,7 @@ pub struct DirkIntegrator<'a> {
     bt: ImplicitBT,
     t: f64,
     y: Mat<f64>,
-    newton_options: NewtonOptions,
-    phantom: PhantomData<&'a ()>,
+    newton: NewtonSolver<'a>,
 }
 
 impl<'a> DirkIntegrator<'a> {
@@ -284,38 +292,53 @@ impl<'a> DirkIntegrator<'a> {
     /// # Panics
     ///
     /// Panics if the Newton options are invalid.
-    pub fn new(t0: f64, y0: MatRef<'_, f64>, bt: ImplicitBT, newton_options: NewtonOptions) -> Self {
+    pub fn new(
+        t0: f64,
+        y0: MatRef<'_, f64>,
+        bt: ImplicitBT,
+        newton_options: NewtonOptions,
+    ) -> Self {
         newton_options.validate().expect("invalid Newton options");
         Self {
             bt,
             t: t0,
             y: y0.to_owned(),
-            newton_options,
-            phantom: Default::default(),
+            newton: NewtonSolver::new(newton_options),
         }
     }
 }
 
-impl<'a> IntegrateSys<'a> for DirkIntegrator<'a> {
+impl<'a> IntegrateImplicitSys<'a> for DirkIntegrator<'a> {
+    fn solver_stats(&self) -> ImplicitSolverStats {
+        self.newton.solver_stats()
+    }
+    fn newton_solver(&mut self) -> &mut NewtonSolver<'a> {
+        &mut self.newton
+    }
+}
+
+impl IntegrateSys for DirkIntegrator<'_> {
     type TimeType = f64;
     type SysStateType = Mat<f64>;
 
-    fn step<'b>(
+    fn print_solver_stats(&self) {
+        self.newton.solver_stats().print();
+    }
+
+    fn reset_solver_stats(&mut self) {
+        self.newton.reset_solver_stats();
+    }
+
+    fn step(
         &mut self,
-        sys: &'b dyn OdeSys<'b>,
+        sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError> {
-        println!("\nDIRK step, t: {:?}, dt: {:?}", self.t, dt);
         let clock = std::time::Instant::now();
-        let res = dirk_step(
-            sys,
-            self.t,
-            self.y.as_ref(),
-            dt,
-            &self.bt,
-            &self.newton_options,
-        );
-        println!("DIRK step time (s): {}", clock.elapsed().as_secs_f64());
+        let res = dirk_step(sys, self.t, self.y.as_ref(), dt, &self.bt, &mut self.newton);
+        self.newton.stats.step_attempts += 1;
+        self.newton.stats.failed_steps += usize::from(res.is_err());
+        self.newton.stats.step_time += clock.elapsed();
         res
     }
 
@@ -328,11 +351,13 @@ impl<'a> IntegrateSys<'a> for DirkIntegrator<'a> {
     }
 
     fn accept_step(&mut self, s: StepResult<Self::TimeType, Self::SysStateType>) {
+        self.newton.stats.accepted_steps += 1;
         self.t = s.t;
         self.y = s.y;
     }
 
     fn reset_ic(&mut self, t0: Self::TimeType, y0: Self::SysStateType) {
+        self.newton.reset();
         self.t = t0;
         self.y = y0;
     }
@@ -361,8 +386,7 @@ pub struct BdfIntegrator<'a> {
     t: f64,
     /// History: index 0 = y_n (most recent), index 1 = y_{n-1}
     y_hist: VecDeque<Mat<f64>>,
-    newton_options: NewtonOptions,
-    phantom: PhantomData<&'a ()>,
+    newton: NewtonSolver<'a>,
 }
 
 impl<'a> BdfIntegrator<'a> {
@@ -387,15 +411,14 @@ impl<'a> BdfIntegrator<'a> {
             order,
             t: t0,
             y_hist,
-            newton_options,
-            phantom: Default::default(),
+            newton: NewtonSolver::new(newton_options),
         }
     }
 
     /// BDF1 delegates to ImplicitBT::implicit_euler()
-    fn step_order_1<'b>(
-        &self,
-        sys: &'b dyn OdeSys<'b>,
+    fn step_order_1(
+        &mut self,
+        sys: &dyn OdeSys,
         dt: f64,
     ) -> Result<StepResult<f64, Mat<f64>>, StepError> {
         dirk_step(
@@ -404,14 +427,14 @@ impl<'a> BdfIntegrator<'a> {
             self.y_hist[0].as_ref(),
             dt,
             &ImplicitBT::implicit_euler(),
-            &self.newton_options,
+            &mut self.newton,
         )
     }
 
     /// BDF2: linear multistep
-    fn step_order_2<'b>(
-        &self,
-        sys: &'b dyn OdeSys<'b>,
+    fn step_order_2(
+        &mut self,
+        sys: &dyn OdeSys,
         dt: f64,
     ) -> Result<StepResult<f64, Mat<f64>>, StepError> {
         let t = self.t;
@@ -421,49 +444,47 @@ impl<'a> BdfIntegrator<'a> {
         // BDF2 formula:
         //   M (y_{n+1} - (4/3)*y_n + (1/3)*y_{n-1}) = (2/3)*dt*f(t+dt, y_{n+1})
         // (M = I when the system has no mass matrix).
-        //
-        // Nonlinear residual:
-        //   g(y) = M (y - (4/3)*y_n + (1/3)*y_{n-1}) - (2/3)*dt*f(t+dt, y) = 0
-        //
-        // Jacobian of g:
-        //   dg/dy = gamma*M - (2/3)*dt*J_f  ==  fjac_shifted(scale=-2dt/3, gamma=1)
-        let scale = -(2.0 / 3.0) * dt;
+        let base = Scale(4.0 / 3.0) * y0 - Scale(1.0 / 3.0) * y1;
         let mass = sys.fmass(t + dt);
-
-        let gfn: &dyn for<'c> Fn(f64, MatRef<'c, f64>) -> Mat<f64> = &|t_arg, y| {
-            let dy = y.as_ref() - faer::Scale(4.0 / 3.0) * y0 + faer::Scale(1.0 / 3.0) * y1;
-            let m_dy = match &mass {
-                None => dy,
-                Some(m) => apply_mass(m.as_ref(), dy.as_ref()),
-            };
-            m_dy - faer::Scale((2.0 / 3.0) * dt) * sys.frhs(t_arg, y)
-        };
-
-        let gfn_jac: &dyn for<'c> Fn(f64, MatRef<'c, f64>) -> ShiftedLinOp<'b> =
-            &|t_arg, y| sys.fjac_shifted(t_arg, y, scale, Some(1.0));
-
-        let y_new = jac_newton(
+        let y_new = solve_stage(
+            &mut self.newton,
+            sys,
             t + dt,
+            base.as_ref(),
             y0,
-            gfn,
-            gfn_jac,
-            Some(&|t_arg, y| sys.fprecond(t_arg, y, scale, Some(1.0))),
-            &self.newton_options,
+            (2.0 / 3.0) * dt,
+            mass.as_deref(),
         )?;
         Ok(StepResult::new(t + dt, dt, y_new, None))
     }
 }
 
-impl<'a> IntegrateSys<'a> for BdfIntegrator<'a> {
+impl<'a> IntegrateImplicitSys<'a> for BdfIntegrator<'a> {
+    fn solver_stats(&self) -> ImplicitSolverStats {
+        self.newton.solver_stats()
+    }
+    fn newton_solver(&mut self) -> &mut NewtonSolver<'a> {
+        &mut self.newton
+    }
+}
+
+impl IntegrateSys for BdfIntegrator<'_> {
     type TimeType = f64;
     type SysStateType = Mat<f64>;
 
-    fn step<'b>(
+    fn print_solver_stats(&self) {
+        self.newton.solver_stats().print();
+    }
+
+    fn reset_solver_stats(&mut self) {
+        self.newton.reset_solver_stats();
+    }
+
+    fn step(
         &mut self,
-        sys: &'b dyn OdeSys<'b>,
+        sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError> {
-        println!("\nBDF step, t: {:?}, dt: {:?}", self.t, dt);
         let clock = std::time::Instant::now();
         let res = match self.order {
             1 => self.step_order_1(sys, dt),
@@ -477,7 +498,9 @@ impl<'a> IntegrateSys<'a> for BdfIntegrator<'a> {
             }
             _ => panic!("BdfIntegrator: unsupported order {}", self.order),
         };
-        println!("BDF step time (s): {}", clock.elapsed().as_secs_f64());
+        self.newton.stats.step_attempts += 1;
+        self.newton.stats.failed_steps += usize::from(res.is_err());
+        self.newton.stats.step_time += clock.elapsed();
         res
     }
 
@@ -490,6 +513,7 @@ impl<'a> IntegrateSys<'a> for BdfIntegrator<'a> {
     }
 
     fn accept_step(&mut self, s: StepResult<Self::TimeType, Self::SysStateType>) {
+        self.newton.stats.accepted_steps += 1;
         self.t = s.t;
         self.y_hist.push_front(s.y);
         if self.y_hist.len() > self.order {
@@ -498,6 +522,7 @@ impl<'a> IntegrateSys<'a> for BdfIntegrator<'a> {
     }
 
     fn reset_ic(&mut self, t0: Self::TimeType, y0: Self::SysStateType) {
+        self.newton.reset();
         self.y_hist.clear();
         self.y_hist.push_front(y0);
         self.t = t0;
@@ -508,10 +533,17 @@ impl<'a> IntegrateSys<'a> for BdfIntegrator<'a> {
 mod test_implicit {
     use super::*;
     use crate::integrator_builder::{ImplicitIntegratorBuilder, ImplicitMethod};
-    use crate::newton::{BacktrackingOptions, jac_newton_sys};
+    use crate::linear_solver::{
+        BicgstabSolver, GmresSolver, LinearSolveStats, LinearSolverOptions,
+    };
+    use crate::newton::BacktrackingOptions;
     use crate::ode_rk::RkIntegrator;
     use crate::test_common::*;
-    use std::sync::Mutex;
+    use faer::matrix_free::Precond;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     /// Test parameters: Lotka-Volterra y0=[5,4], 10 steps * dt=0.01, tf=0.1
     const DT: f64 = 0.01;
@@ -521,7 +553,10 @@ mod test_implicit {
     fn tight_newton_options() -> NewtonOptions {
         NewtonOptions {
             residual_atol: 1e-12,
-            linear_rtol: 1e-12,
+            linear: LinearSolverOptions {
+                rtol: 1e-12,
+                ..Default::default()
+            },
             ..NewtonOptions::default()
         }
     }
@@ -530,97 +565,325 @@ mod test_implicit {
     struct PreconditionerRequest {
         time: f64,
         state: [f64; 2],
-        scale: f64,
-        gamma: Option<f64>,
+        shift: Shift,
+        kind: LinearSolveKind,
     }
+
+    struct DiagonalMassSys;
 
     #[derive(Default)]
-    struct DiagonalMassSys {
-        requests: Mutex<Vec<PreconditionerRequest>>,
+    struct DiagonalProvider {
+        requests: Rc<RefCell<Vec<PreconditionerRequest>>>,
+        inverse: Option<faer::diag::Diag<f64>>,
+        builds: Rc<Cell<usize>>,
+        previous_shift: Option<Shift>,
     }
 
-    impl<'a> OdeSys<'a> for DiagonalMassSys {
+    impl OdeSys for DiagonalMassSys {
         fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
             faer::mat![[-2.0 * x[(0, 0)]], [-32.0 * x[(1, 0)]]]
         }
 
-        fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+        fn fjac(&self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
             Box::new(faer::col![-2.0, -32.0].into_diagonal())
         }
 
-        fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+        fn fmass(&self, _t: f64) -> Option<Box<dyn LinOp<f64> + '_>> {
             Some(Box::new(faer::col![2.0, 8.0].into_diagonal()))
         }
+    }
 
-        fn fprecond(
-            &'a self,
-            time: f64,
-            x: MatRef<'_, f64>,
-            scale: f64,
-            gamma: Option<f64>,
-        ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
-            self.requests.lock().unwrap().push(PreconditionerRequest {
-                time,
+    impl PreconditionerProvider for DiagonalProvider {
+        fn prepare(
+            &mut self,
+            lin_sys: LinearSystem<'_>,
+        ) -> Result<Option<&dyn Precond<f64>>, StepError> {
+            let LinearSystem {
+                t, x, shift, kind, ..
+            } = lin_sys;
+            self.requests.borrow_mut().push(PreconditionerRequest {
+                time: t,
                 state: [x[(0, 0)], x[(1, 0)]],
-                scale,
-                gamma,
+                shift,
+                kind,
             });
-            let gamma = gamma.unwrap_or(0.0);
-            let inverse_diagonal = faer::col![
-                (2.0 * gamma - 2.0 * scale).recip(),
-                (8.0 * gamma - 32.0 * scale).recip(),
-            ];
-            Ok(Some(Box::new(inverse_diagonal.into_diagonal())))
+            if self.previous_shift != Some(shift) {
+                self.builds.set(self.builds.get() + 1);
+                let inverse = faer::col![
+                    (2.0 * shift.mass - 2.0 * shift.jacobian).recip(),
+                    (8.0 * shift.mass - 32.0 * shift.jacobian).recip(),
+                ];
+                self.inverse = Some(inverse.into_diagonal());
+                self.previous_shift = Some(shift);
+            }
+            Ok(self.inverse.as_ref().map(|p| p as &dyn Precond<f64>))
+        }
+        fn reset(&mut self) {
+            self.previous_shift = None;
+        }
+    }
+
+    #[test]
+    fn runtime_preconditioner_replacement_preserves_bdf_history() {
+        let y0 = faer::mat![[1.0], [1.0]];
+        let options = NewtonOptions {
+            linear: LinearSolverOptions {
+                max_iters: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut solver = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf2)
+            .with_newton_options(options)
+            .with_lin_solver(GmresSolver::default().with_precond(DiagonalProvider::default()))
+            .build()
+            .unwrap();
+        let first = solver.step(&DiagonalMassSys, 0.25).unwrap();
+        solver.accept_step(first);
+        solver.set_precond(None).unwrap();
+        assert!(solver.step(&DiagonalMassSys, 0.25).is_err());
+        solver
+            .set_precond(Some(Box::new(DiagonalProvider::default())))
+            .unwrap();
+        let second = solver.step(&DiagonalMassSys, 0.25).unwrap();
+        assert_eq!(second.t, 0.5);
+        assert!((second.y[(0, 0)] - 22.0 / 35.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn providers_are_independent_and_reuse_factors_until_reset_or_shift_change() {
+        let sys = DiagonalMassSys;
+        let y0 = faer::mat![[1.0], [1.0]];
+        for method in [ImplicitMethod::Bdf1, ImplicitMethod::Sdirk22] {
+            let make_solver = || {
+                let pc = DiagonalProvider::default();
+                let builds = pc.builds.clone();
+                let solver = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), method)
+                    .with_precond(pc)
+                    .build()
+                    .unwrap();
+                (solver, builds)
+            };
+            let (mut a, a_builds) = make_solver();
+            let (mut b, b_builds) = make_solver();
+            run_steps(a.as_mut(), &sys, 0.25, 2);
+            assert_eq!((a_builds.get(), b_builds.get()), (1, 0));
+            // Discard one proposal and retry at a different step size.
+            a.step(&sys, 0.25).unwrap();
+            a.step(&sys, 0.125).unwrap();
+            assert_eq!(a.time(), 0.5);
+            assert_eq!(a_builds.get(), 2);
+            a.reset_ic(0.0, y0.clone());
+            let restarted = a.step(&sys, 0.125).unwrap();
+            let fresh = b.step(&sys, 0.125).unwrap();
+            assert_eq!(restarted.y, fresh.y);
+            assert_eq!((a_builds.get(), b_builds.get()), (3, 1));
+        }
+    }
+
+    #[test]
+    fn custom_solver_handles_mass_and_newton_and_propagates_failure() {
+        struct DiagonalSolve(Rc<RefCell<Vec<LinearSolveKind>>>);
+        impl LinearSolver<'_> for DiagonalSolve {
+            fn solve(
+                &mut self,
+                lin_sys: LinearSystem<'_>,
+                rhs: MatRef<'_, f64>,
+                mut out: MatMut<'_, f64>,
+                options: &LinearSolverOptions,
+            ) -> Result<LinearSolveStats, StepError> {
+                assert_eq!(options.max_iters, 1);
+                assert_eq!(out.norm_max(), 0.0);
+                self.0.borrow_mut().push(lin_sys.kind);
+                if self.0.borrow().len() == 3 {
+                    return Err(StepError {
+                        error_code: 77,
+                        msg: "factorization failed".into(),
+                    });
+                }
+                // For a diagonal operator, W * ones gives its diagonal.
+                let diagonal = apply_linop(lin_sys.w_op, Mat::ones(2, 1).as_ref());
+                for i in 0..2 {
+                    out[(i, 0)] = rhs[(i, 0)] / diagonal[(i, 0)];
+                }
+                let residual_norm = (rhs - apply_linop(lin_sys.w_op, out.as_ref())).norm_l2();
+                Ok(LinearSolveStats {
+                    iterations: 1,
+                    operator_products: 2,
+                    residual_norm,
+                })
+            }
+        }
+        let x0 = faer::mat![[1.0], [1.0]];
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut solver =
+            ImplicitIntegratorBuilder::new(0.0, x0.as_ref(), ImplicitMethod::CrankNicolson)
+                .with_lin_solver(DiagonalSolve(calls.clone()))
+                .with_newton_options(NewtonOptions {
+                    linear: LinearSolverOptions {
+                        max_iters: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+        let first = solver.step(&DiagonalMassSys, 0.25).unwrap();
+        assert!((first.y[(0, 0)] - 7.0 / 9.0).abs() < 1e-12);
+        assert!((first.y[(1, 0)] - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(
+            *calls.borrow(),
+            [
+                LinearSolveKind::Mass,
+                LinearSolveKind::Newton { iteration: 1 }
+            ]
+        );
+        solver.accept_step(first);
+        let err = solver.step(&DiagonalMassSys, 0.25).err().unwrap();
+        assert_eq!(err.error_code, 77);
+        assert!(err.msg.contains("mass matrix solve failed"));
+        assert_eq!(solver.time(), 0.25);
+
+        // Replace the failed backend on the built DIRK stepper and retry.
+        let retry_calls = Rc::new(RefCell::new(Vec::new()));
+        solver.set_lin_solver(Box::new(DiagonalSolve(retry_calls.clone())));
+        let second = solver.step(&DiagonalMassSys, 0.25).unwrap();
+        assert_eq!(retry_calls.borrow().len(), 2);
+        assert_eq!(calls.borrow().len(), 3);
+        assert_eq!(second.t, 0.5);
+        assert!((second.y[(0, 0)] - 49.0 / 81.0).abs() < 1e-12);
+        assert!((second.y[(1, 0)] - 1.0 / 9.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bicgstab_preconditions_mass_and_newton_solves_and_resets_provider() {
+        let y0 = faer::mat![[1.0], [1.0]];
+        let options = NewtonOptions {
+            linear: LinearSolverOptions {
+                max_iters: 1,
+                ..Default::default()
+            },
+            max_iters: 1,
+            ..Default::default()
+        };
+        let mut solver =
+            ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::CrankNicolson)
+                .with_newton_options(options)
+                .with_lin_solver(BicgstabSolver::default())
+                .build()
+                .unwrap();
+        let err = solver.step(&DiagonalMassSys, 0.25).err().unwrap();
+        assert!(err.msg.contains("mass matrix solve failed: BiCGSTAB"));
+
+        let provider = DiagonalProvider::default();
+        let requests = provider.requests.clone();
+        let builds = provider.builds.clone();
+        solver.set_precond(Some(Box::new(provider))).unwrap();
+        let step = solver.step(&DiagonalMassSys, 0.25).unwrap();
+        assert!((step.y[(0, 0)] - 7.0 / 9.0).abs() < 1e-12);
+        assert!((step.y[(1, 0)] - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(requests.borrow().len(), 2);
+        assert_eq!(requests.borrow()[0].kind, LinearSolveKind::Mass);
+        assert_eq!(
+            requests.borrow()[1].kind,
+            LinearSolveKind::Newton { iteration: 1 }
+        );
+        assert_eq!(builds.get(), 2);
+
+        let stats = solver.solver_stats();
+        assert_eq!(
+            (
+                stats.step_attempts,
+                stats.accepted_steps,
+                stats.failed_steps
+            ),
+            (2, 0, 1)
+        );
+        assert_eq!(
+            (
+                stats.linear_solves,
+                stats.mass_solves,
+                stats.linear_failures
+            ),
+            (3, 2, 1)
+        );
+        assert_eq!((stats.nonlinear_solves, stats.newton_iterations), (1, 1));
+        assert_eq!(stats.preconditioner_requests, 2);
+        assert_eq!(stats.linear_iterations, 2);
+        // Both successful solves converge after the first BiCGSTAB half-step.
+        assert_eq!(stats.operator_products, 4);
+        assert!(stats.step_time >= stats.linear_solve_time);
+
+        // With zero initial data only the explicit mass solve runs. Repeating
+        // it after reset must rebuild even though its shift is unchanged.
+        for count in [3, 4] {
+            solver.reset_ic(0.0, Mat::zeros(2, 1));
+            let step = solver.step(&DiagonalMassSys, 0.25).unwrap();
+            assert_eq!(step.y.norm_max(), 0.0);
+            assert_eq!(builds.get(), count);
         }
     }
 
     #[test]
     fn dirk_preconditions_explicit_mass_and_implicit_stage_solves() {
-        let sys = DiagonalMassSys::default();
+        let sys = DiagonalMassSys;
+        let provider = DiagonalProvider::default();
+        let requests = provider.requests.clone();
         let x0 = faer::mat![[1.0], [1.0]];
         let options = NewtonOptions {
-            max_linear_iters: 1,
+            linear: LinearSolverOptions {
+                max_iters: 1,
+                ..Default::default()
+            },
             max_iters: 1,
             ..NewtonOptions::default()
         };
         let mut solver =
             ImplicitIntegratorBuilder::new(2.0, x0.as_ref(), ImplicitMethod::CrankNicolson)
                 .with_newton_options(options)
+                .with_precond(provider)
                 .build()
                 .unwrap();
         let step = solver.step(&sys, 0.25).unwrap();
         assert!((step.y[(0, 0)] - 7.0 / 9.0).abs() < 1e-12);
         assert!((step.y[(1, 0)] - 1.0 / 3.0).abs() < 1e-12);
 
-        let requests = sys.requests.lock().unwrap();
+        let requests = requests.borrow();
         assert_eq!(requests.len(), 2);
         assert_eq!(
             requests[0],
             PreconditionerRequest {
                 time: 2.0,
                 state: [1.0, 1.0],
-                scale: 0.0,
-                gamma: Some(1.0),
+                shift: Shift::MASS,
+                kind: LinearSolveKind::Mass,
             }
         );
         assert_eq!(requests[1].time, 2.25);
-        assert_eq!(requests[1].scale, -0.125);
-        assert_eq!(requests[1].gamma, Some(1.0));
+        assert_eq!(requests[1].shift, Shift::implicit(0.125));
+        assert_eq!(requests[1].kind, LinearSolveKind::Newton { iteration: 1 });
         assert!((requests[1].state[0] - 0.875).abs() < 1e-12);
         assert!((requests[1].state[1] - 0.5).abs() < 1e-12);
     }
 
     #[test]
     fn bdf2_preconditions_bootstrap_and_multistep_solves() {
-        let sys = DiagonalMassSys::default();
+        let sys = DiagonalMassSys;
+        let provider = DiagonalProvider::default();
+        let requests = provider.requests.clone();
         let x0 = faer::mat![[1.0], [1.0]];
         let options = NewtonOptions {
-            max_linear_iters: 1,
+            linear: LinearSolverOptions {
+                max_iters: 1,
+                ..Default::default()
+            },
             max_iters: 1,
             ..NewtonOptions::default()
         };
         let dt = 0.25;
-        let mut solver = BdfIntegrator::new(2.0, x0.as_ref(), 2, options);
+        let mut solver = BdfIntegrator::new(2.0, x0.as_ref(), 2, options)
+            .with_precond(provider)
+            .unwrap();
         let first = solver.step(&sys, dt).unwrap();
         assert!((first.y[(0, 0)] - 0.8).abs() < 1e-12);
         assert!((first.y[(1, 0)] - 0.5).abs() < 1e-12);
@@ -630,19 +893,19 @@ mod test_implicit {
         assert!((second.y[(0, 0)] - 22.0 / 35.0).abs() < 1e-12);
         assert!((second.y[(1, 0)] - 0.2).abs() < 1e-12);
         assert_eq!(
-            *sys.requests.lock().unwrap(),
+            *requests.borrow(),
             [
                 PreconditionerRequest {
                     time: 2.25,
                     state: [1.0, 1.0],
-                    scale: -dt,
-                    gamma: Some(1.0),
+                    shift: Shift::implicit(dt),
+                    kind: LinearSolveKind::Newton { iteration: 1 },
                 },
                 PreconditionerRequest {
                     time: 2.5,
                     state: first_state,
-                    scale: -(2.0 / 3.0) * dt,
-                    gamma: Some(1.0),
+                    shift: Shift::implicit((2.0 / 3.0) * dt),
+                    kind: LinearSolveKind::Newton { iteration: 1 },
                 },
             ]
         );
@@ -650,31 +913,37 @@ mod test_implicit {
 
     #[test]
     fn ode_newton_requests_preconditioner_for_its_operator() {
-        let sys = DiagonalMassSys::default();
+        let sys = DiagonalMassSys;
+        let provider = DiagonalProvider::default();
+        let requests = provider.requests.clone();
         let x0 = faer::mat![[1.0], [1.0]];
         let options = NewtonOptions {
-            max_linear_iters: 1,
+            linear: LinearSolverOptions {
+                max_iters: 1,
+                ..Default::default()
+            },
             max_iters: 1,
             ..NewtonOptions::default()
         };
-        let solution = jac_newton_sys(2.0, 1.0, 0.0, x0.as_ref(), &sys, &options).unwrap();
+        let solution = NewtonSolver::new(options)
+            .with_lin_solver(GmresSolver::default().with_precond(provider))
+            .solve_sys(&sys, 2.0, x0.as_ref(), Shift::JACOBIAN)
+            .unwrap();
         assert!(solution.norm_l2() < 1e-12);
         assert_eq!(
-            *sys.requests.lock().unwrap(),
+            *requests.borrow(),
             [PreconditionerRequest {
                 time: 2.0,
                 state: [1.0, 1.0],
-                scale: 1.0,
-                gamma: Some(0.0),
+                shift: Shift::JACOBIAN,
+                kind: LinearSolveKind::Newton { iteration: 1 },
             }]
         );
     }
 
-    /// Convenience stepper used with `dyn IntegrateSys` (for integrators that
-    /// carry a phantom lifetime, e.g. `BdfIntegrator` and `DirkIntegrator`).
-    fn run_steps<'a>(
-        solver: &mut dyn IntegrateSys<'a, TimeType = f64, SysStateType = Mat<f64>>,
-        sys: &'a dyn OdeSys<'a>,
+    fn run_steps(
+        solver: &mut dyn IntegrateSys<TimeType = f64, SysStateType = Mat<f64>>,
+        sys: &dyn OdeSys,
         dt: f64,
         n: usize,
     ) {
@@ -761,7 +1030,12 @@ mod test_implicit {
         let y_rk4 = rk4_reference();
         let sys = TestLvFdSys::new();
         let y0 = faer::mat![[5.0,], [4.0,]];
-        let mut solver = DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk22(), tight_newton_options());
+        let mut solver = DirkIntegrator::new(
+            0.0,
+            y0.as_ref(),
+            ImplicitBT::sdirk22(),
+            tight_newton_options(),
+        );
         run_steps(&mut solver, &sys, DT, N_STEPS);
         let y = solver.state();
         println!("SDIRK22 FD at t={T_END}: y = {:?}", y);
@@ -774,7 +1048,12 @@ mod test_implicit {
         let y_rk4 = rk4_reference();
         let sys = TestLvSys::new();
         let y0 = faer::mat![[5.0,], [4.0,]];
-        let mut solver = DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk22(), tight_newton_options());
+        let mut solver = DirkIntegrator::new(
+            0.0,
+            y0.as_ref(),
+            ImplicitBT::sdirk22(),
+            tight_newton_options(),
+        );
         run_steps(&mut solver, &sys, DT, N_STEPS);
         let y = solver.state();
         println!("SDIRK22 exact Jac at t={T_END}: y = {:?}", y);
@@ -788,7 +1067,12 @@ mod test_implicit {
         let y_rk4 = rk4_reference();
         let sys = TestLvFdSys::new();
         let y0 = faer::mat![[5.0,], [4.0,]];
-        let mut solver = DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk32(), tight_newton_options());
+        let mut solver = DirkIntegrator::new(
+            0.0,
+            y0.as_ref(),
+            ImplicitBT::sdirk32(),
+            tight_newton_options(),
+        );
         run_steps(&mut solver, &sys, DT, N_STEPS);
         let y = solver.state();
         println!("SDIRK32 FD at t={T_END}: y = {:?}", y);
@@ -801,7 +1085,12 @@ mod test_implicit {
         let y_rk4 = rk4_reference();
         let sys = TestLvSys::new();
         let y0 = faer::mat![[5.0,], [4.0,]];
-        let mut solver = DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk32(), tight_newton_options());
+        let mut solver = DirkIntegrator::new(
+            0.0,
+            y0.as_ref(),
+            ImplicitBT::sdirk32(),
+            tight_newton_options(),
+        );
         run_steps(&mut solver, &sys, DT, N_STEPS);
         let y = solver.state();
         println!("SDIRK32 exact Jac at t={T_END}: y = {:?}", y);
@@ -833,7 +1122,12 @@ mod test_implicit {
         let y_rk4 = rk4_reference();
         let sys = TestLvSys::new();
         let y0 = faer::mat![[5.0,], [4.0,]];
-        let mut solver = DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk33(), tight_newton_options());
+        let mut solver = DirkIntegrator::new(
+            0.0,
+            y0.as_ref(),
+            ImplicitBT::sdirk33(),
+            tight_newton_options(),
+        );
         run_steps(&mut solver, &sys, DT, N_STEPS);
         let y = solver.state();
         println!("SDIRK33 Alexander at t={T_END}: y = {:?}", y);
@@ -867,7 +1161,8 @@ mod test_implicit {
         for (name, bt, order, tol_rel) in methods {
             let sys = TestLvSys::new();
             let y0 = faer::mat![[5.0_f64,], [4.0_f64,]];
-            let mut solver = DirkIntegrator::new(0.0, y0.as_ref(), bt.clone(), tight_newton_options());
+            let mut solver =
+                DirkIntegrator::new(0.0, y0.as_ref(), bt.clone(), tight_newton_options());
             run_steps(&mut solver, &sys, DT, N_STEPS);
             let y = solver.state();
 
@@ -903,14 +1198,11 @@ mod test_implicit {
         m: Mat<f64>,
     }
 
-    impl<'a> OdeSys<'a> for MassLvSys {
+    impl OdeSys for MassLvSys {
         fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
             crate::ode_utils::lv_sys_rhs(t, x)
         }
-        fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-            Box::new(get_fd_jac(self, t, x))
-        }
-        fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+        fn fmass(&self, _t: f64) -> Option<Box<dyn LinOp<f64> + '_>> {
             Some(Box::new(self.m.clone()))
         }
     }
@@ -920,16 +1212,13 @@ mod test_implicit {
         m_inv_diag: Vec<f64>,
     }
 
-    impl<'a> OdeSys<'a> for ScaledLvSys {
+    impl OdeSys for ScaledLvSys {
         fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
             let mut f = crate::ode_utils::lv_sys_rhs(t, x);
             for i in 0..f.nrows() {
                 f[(i, 0)] *= self.m_inv_diag[i];
             }
             f
-        }
-        fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-            Box::new(get_fd_jac(self, t, x))
         }
     }
 
@@ -950,7 +1239,10 @@ mod test_implicit {
             ..tight_newton_options()
         };
 
-        let mut integrators: Vec<(&str, Box<dyn Fn() -> Box<dyn IntegrateSys<'static, TimeType = f64, SysStateType = Mat<f64>>>>)> = Vec::new();
+        let mut integrators: Vec<(
+            &str,
+            Box<dyn Fn() -> Box<dyn IntegrateSys<TimeType = f64, SysStateType = Mat<f64>>>>,
+        )> = Vec::new();
         for (name, order) in [("bdf1", 1), ("bdf2", 2)] {
             let y0 = y0.clone();
             integrators.push((
@@ -985,7 +1277,10 @@ mod test_implicit {
             }
             let diff = (with_mass.state() - scaled.state()).norm_max();
             println!("{name}: |y_mass - y_scaled|_max = {diff:.3e}");
-            assert!(diff < 1e-7, "{name}: mass matrix result differs by {diff:.3e}");
+            assert!(
+                diff < 1e-7,
+                "{name}: mass matrix result differs by {diff:.3e}"
+            );
         }
     }
 
@@ -997,14 +1292,14 @@ mod test_implicit {
         m: Mat<f64>,
     }
 
-    impl<'a> OdeSys<'a> for DaeSys {
+    impl OdeSys for DaeSys {
         fn frhs(&self, _t: f64, x: MatRef<f64>) -> Mat<f64> {
             self.a.as_ref() * x
         }
-        fn fjac<'b>(&'a self, _t: f64, _x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
+        fn fjac(&self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
             Box::new(self.a.clone())
         }
-        fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+        fn fmass(&self, _t: f64) -> Option<Box<dyn LinOp<f64> + '_>> {
             Some(Box::new(self.m.clone()))
         }
     }
@@ -1018,12 +1313,55 @@ mod test_implicit {
         let y0 = faer::mat![[1.0_f64,], [1.0_f64,]];
 
         // (name, integrator). All stages are implicit so a singular M is allowed.
-        let mut solvers: Vec<(&str, Box<dyn IntegrateSys<'static, TimeType = f64, SysStateType = Mat<f64>>>)> = vec![
-            ("bdf1", Box::new(BdfIntegrator::new(0.0, y0.as_ref(), 1, tight_newton_options()))),
-            ("bdf2", Box::new(BdfIntegrator::new(0.0, y0.as_ref(), 2, tight_newton_options()))),
-            ("sdirk22", Box::new(DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk22(), tight_newton_options()))),
-            ("sdirk32", Box::new(DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk32(), tight_newton_options()))),
-            ("sdirk33", Box::new(DirkIntegrator::new(0.0, y0.as_ref(), ImplicitBT::sdirk33(), tight_newton_options()))),
+        let mut solvers: Vec<(
+            &str,
+            Box<dyn IntegrateSys<TimeType = f64, SysStateType = Mat<f64>>>,
+        )> = vec![
+            (
+                "bdf1",
+                Box::new(BdfIntegrator::new(
+                    0.0,
+                    y0.as_ref(),
+                    1,
+                    tight_newton_options(),
+                )),
+            ),
+            (
+                "bdf2",
+                Box::new(BdfIntegrator::new(
+                    0.0,
+                    y0.as_ref(),
+                    2,
+                    tight_newton_options(),
+                )),
+            ),
+            (
+                "sdirk22",
+                Box::new(DirkIntegrator::new(
+                    0.0,
+                    y0.as_ref(),
+                    ImplicitBT::sdirk22(),
+                    tight_newton_options(),
+                )),
+            ),
+            (
+                "sdirk32",
+                Box::new(DirkIntegrator::new(
+                    0.0,
+                    y0.as_ref(),
+                    ImplicitBT::sdirk32(),
+                    tight_newton_options(),
+                )),
+            ),
+            (
+                "sdirk33",
+                Box::new(DirkIntegrator::new(
+                    0.0,
+                    y0.as_ref(),
+                    ImplicitBT::sdirk33(),
+                    tight_newton_options(),
+                )),
+            ),
         ];
         for (name, solver) in solvers.iter_mut() {
             for _ in 0..N_STEPS {
@@ -1034,7 +1372,10 @@ mod test_implicit {
             let constraint = (y[(0, 0)] - y[(1, 0)]).abs();
             let err = (y[(0, 0)] - (-T_END).exp()).abs();
             println!("{name}: constraint = {constraint:.3e}, y1 err = {err:.3e}");
-            assert!(constraint < 1e-8, "{name}: algebraic constraint violated: {constraint:.3e}");
+            assert!(
+                constraint < 1e-8,
+                "{name}: algebraic constraint violated: {constraint:.3e}"
+            );
             assert!(err < 1e-3, "{name}: y1 error {err:.3e}");
         }
     }

@@ -60,6 +60,8 @@ use std::collections::HashMap;
 /// matrix. The adaptive evaluation updates the current Krylov dimension, so it
 /// persists between calls.
 pub struct KrylovExpm {
+    /// Arnoldi steps completed across adaptive phi actions and substeps.
+    operator_products: usize,
     /// dense matrix exponential and phi function evaluator
     expmv: Box<dyn DensePhikvEvaluator>,
     /// current krylov dim
@@ -121,6 +123,7 @@ impl KrylovExpm {
         assert!(krylov_dim_max > 0);
         assert!(m <= krylov_dim_max);
         Self {
+            operator_products: 0,
             expmv,
             m: min(m, krylov_dim_max),
             krylov_dim_max: krylov_dim_max,
@@ -340,6 +343,7 @@ impl KrylovExpm {
             self.m,
             self.iom,
         );
+        self.operator_products += breakdown_m;
         let mut qs_initialized = breakdown_m + 1;
 
         const BUFFER_M: usize = 2;
@@ -428,6 +432,8 @@ impl KrylovExpm {
                         dim_inc,
                         self.iom,
                     );
+                    // Restarted Arnoldi returns the end index, not the increment.
+                    self.operator_products += bd_n - self.m;
                     qs_initialized = bd_n + 1;
                     breakdown_m = bd_n;
                     breakdown_flag = bd;
@@ -622,6 +628,10 @@ impl KrylovExpm {
 }
 
 impl LinOpPhikvEvaluator for KrylovExpm {
+    fn operator_products(&self) -> usize {
+        self.operator_products
+    }
+
     fn apply_phi_k_v(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,

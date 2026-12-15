@@ -1085,6 +1085,8 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
 ///   transpose-free action of linear combinations of phi-functions from
 ///   exponential integrators", J. Comput. Appl. Math. 423 (2023) 114973.
 pub struct LejaPhiEval {
+    /// Polynomial and Taylor-prefix products, excluding spectrum estimation.
+    operator_products: usize,
     /// the leja points
     leja_x: LejaPoints,
     /// the base leja points
@@ -1141,6 +1143,7 @@ impl LejaPhiEval {
         leja_ellipse_adapter: Box<dyn GetSpectrumBounds>,
     ) -> Self {
         Self {
+            operator_products: 0,
             m: m,
             leja_x: leja_x.clone(),
             leja_base: leja_x,
@@ -1553,7 +1556,7 @@ impl LejaPhiEval {
     /// The $n \times 1$ matrix holding the linear combination of the
     /// phi-function-vector products.
     pub fn leja_expmv_substep(
-        &self,
+        &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
         tau: f64,
         vb: &[MatRef<'_, f64>],
@@ -1575,7 +1578,7 @@ impl LejaPhiEval {
         let spectrum_tau = if self.prepared_tau.is_some() { tau } else { 1.0 };
         let (shift, scale) = (spectrum_tau * shift, spectrum_tau * scale);
         let p = ext_a_dt.nrows() - n;
-        let fn_init_prefix = |sub_tau: f64, sub_scale: f64| {
+        let fn_init_prefix = |sub_tau: f64, sub_scale: f64, products: &mut usize| {
             if !self.krylov_reuse || !self.prepared_reuse || self.prepared_tau != Some(tau)
                 || sub_scale.abs() < f64::EPSILON || self.method == "taylor"
                 || self.leja_x.n_leja_real() >= self.m
@@ -1586,7 +1589,10 @@ impl LejaPhiEval {
             let (prefix, w_p) = match &self.tay_prefix {
                 Some((cached_tau, prefix, w_p)) if *cached_tau == sub_tau =>
                     (prefix.clone(), w_p.clone()),
-                _ => taylor_prefix(ext_a_dt, sub_tau, w_t.as_ref(), p),
+                _ => {
+                    *products += p;
+                    taylor_prefix(ext_a_dt, sub_tau, w_t.as_ref(), p)
+                }
             };
             Some((p, prefix, faer::Scale(1.0 / sub_scale.powi(p as i32)) * w_p.as_ref()))
         };
@@ -1594,10 +1600,10 @@ impl LejaPhiEval {
         if self.max_substeps == 0 {
             // compute newton polynomial coefficients of exp(z_sc) with z_sc = shift + scale*z
             let coeffs = self.leja_poly_coeffs(&lp, shift, scale, 1.0);
-            let prefix = fn_init_prefix(tau, scale);
+            let prefix = fn_init_prefix(tau, scale, &mut self.operator_products);
 
             // no substep
-            let (_conv, _iters) = self.complex_conj_leja_expmv(
+            let (conv, iters) = self.complex_conj_leja_expmv(
                 w.as_mut(),
                 ext_a_dt,
                 tau,
@@ -1608,9 +1614,10 @@ impl LejaPhiEval {
                 prefix,
                 self.krylov_reuse && self.prepared_reuse,
             );
+            self.operator_products += iters;
             println!(
                 "converged: {}, leja iters: {}, shift: {}, scale: {}",
-                _conv, _iters, shift, scale
+                conv, iters, shift, scale
             );
         } else {
             // Substep the solution y_n+1 = exp(tau_sub * dt * A)*y_n
@@ -1621,12 +1628,12 @@ impl LejaPhiEval {
             let scale_tau = scale * sub_frac;
             // Scale the prepared spectrum to the substep.
             let coeffs = self.leja_poly_coeffs(&lp, shift_tau, scale_tau, 1.0);
-            let mut first_prefix = fn_init_prefix(tau_sub, scale_tau);
+            let mut first_prefix = fn_init_prefix(tau_sub, scale_tau, &mut self.operator_products);
             for i in 0..self.max_substeps {
                 println!("substep: {} / {}", i + 1, self.max_substeps);
                 let prefix = first_prefix.take();
 
-                let (_conv, _iters) = self.complex_conj_leja_expmv(
+                let (conv, iters) = self.complex_conj_leja_expmv(
                     w.as_mut(),
                     ext_a_dt,
                     tau_sub,
@@ -1637,10 +1644,10 @@ impl LejaPhiEval {
                     prefix,
                     i == 0 && self.krylov_reuse && self.prepared_reuse,
                 );
-
+                self.operator_products += iters;
                 println!(
                     "sub converged: {}, leja iters: {}, shift: {}, scale: {}",
-                    _conv, _iters, shift_tau, scale_tau
+                    conv, iters, shift_tau, scale_tau
                 );
 
                 // update current solution substep vector
@@ -1748,6 +1755,10 @@ impl LejaPhiEval {
 }
 
 impl LinOpPhikvEvaluator for LejaPhiEval {
+    fn operator_products(&self) -> usize {
+        self.operator_products + self.leja_ellipse_adapter.operator_products()
+    }
+
     fn apply_phi_k_v(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
@@ -1834,6 +1845,7 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         let p_eff = *ks.iter().max().expect("at least one order is required");
         let sub_tau = if self.max_substeps == 0 { tau } else { tau / self.max_substeps as f64 };
         let (prefix, w) = taylor_prefix(ext_a_dt, sub_tau, u.as_ref(), p_eff);
+        self.operator_products += p_eff;
         let mut v0 = w.get(0..a_lo.nrows(), ..).to_owned();
         if v0.norm_l2() == 0.0 {
             v0 = Mat::ones(a_lo.nrows(), 1);
@@ -1868,6 +1880,11 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
 /// a Leja sequence (see [`shift_scale_leja`]). Adapters may also expose Ritz
 /// values and the Krylov subspace used to obtain them.
 pub trait GetSpectrumBounds {
+    /// Cumulative operator products spent estimating the spectrum.
+    fn operator_products(&self) -> usize {
+        0
+    }
+
     /// Updates the spectrum bounds, with optional caching (may skip Arnoldi if unchanged).
     ///
     /// # Arguments
@@ -1947,6 +1964,7 @@ pub trait GetSpectrumBounds {
 /// polynomial evaluator.
 #[derive(Clone, Debug)]
 pub struct LejaEllipseAdapterArnoldiIOM {
+    operator_products: usize,
     // spectrum parameters
     a: f64,
     b: f64,
@@ -1999,6 +2017,7 @@ impl LejaEllipseAdapterArnoldiIOM {
             a,
             b,
             c,
+            operator_products: 0,
             spec_norm: 0.0,
             spec_scale: None,
             spec_norm_tol,
@@ -2014,12 +2033,17 @@ impl LejaEllipseAdapterArnoldiIOM {
 }
 
 impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
+    fn operator_products(&self) -> usize {
+        self.operator_products
+    }
+
     fn update(&mut self, a_lo: &dyn LinOp<f64>, v: MatRef<f64>, scale: f64, force_update: bool) {
         let ones = faer::Mat::ones(a_lo.nrows(), 1);
         let mut av = faer::Mat::zeros(a_lo.nrows(), 1);
         let par = faer::get_global_parallelism();
         let mut mem_buf = MemBuffer::new(a_lo.apply_scratch(ones.ncols(), par));
         a_lo.apply(av.as_mut(), ones.as_ref(), par, MemStack::new(&mut mem_buf));
+        self.operator_products += 1;
         let spec_norm = av.norm_l2();
 
         // A nonzero operator can annihilate the vector of ones, so the norm
@@ -2044,6 +2068,8 @@ impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
                 false,
             );
 
+            // One Ritz value per completed Arnoldi step, including early breakdown.
+            self.operator_products += ritz_re.len();
             // safety factor
             let sf = self.spec_saftey_factor;
             let (a, b, c) = (sf * fit_a, fit_b, sf * fit_c);
@@ -3043,9 +3069,14 @@ mod test_matexp_leja {
 
         adapter.update(&operator, zero.as_ref(), 0.5, false);
         assert!(adapter.get_ritz_leja().is_none());
+        assert_eq!(adapter.operator_products(), 1); // norm probe only
 
         adapter.update(&operator, seed.as_ref(), 0.5, false);
         assert!(adapter.get_ritz_leja().is_some());
+        let products = adapter.operator_products();
+        assert_eq!(products, 2 + adapter.n_ritz());
+        adapter.update(&operator, seed.as_ref(), 0.5, false);
+        assert_eq!(adapter.operator_products(), products + 1); // cached spectrum
         assert_approx_eq!(adapter.get_bounds().0, -2.0, 1e-12);
     }
 

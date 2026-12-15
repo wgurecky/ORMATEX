@@ -1,96 +1,70 @@
-/// Bateman example
-/// showing use of BDF, RK, and EPIRK time integrators
-use ormatex::matexp_krylov;
-use ormatex::matexp_pade;
-use ormatex::ode_epirk;
-use ormatex::ode_traits::IntegrateSys;
-use ormatex::test_common::*;
+//! Bateman decay chain with EPI2 and a finite-difference Jacobian.
+//! Run with `cargo run --release --example ex_sys_2` (add `--features plot` for SVG).
+use ormatex::integrator_builder::{
+    DenseExpmMethod, ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
+};
+use ormatex::test_common::TestBatemanFdSys;
 
 // optional deps for plotting
 #[cfg(feature = "plot")]
 use kuva::prelude::*;
 
-pub fn main() {
-    // setup system
-    let test_sys = TestBatemanFdSys::new();
-
-    // initial species concentrations
-    let y0 = faer::mat![[0.001,], [0.1,], [1.0,],];
-
-    // setup the integrator
-    // let mut sys_solver = ode_implicit::BdfIntegrator::new(0.0, y0.as_ref(), 2);
-    // let mut sys_solver = ode_rk::RkIntegrator::new(0.0, y0.as_ref(), 2);
-    let iom = 2;
-    let krylov_dim = 3;
-    let m = 3;
-    let tol = 1e-12;
-    let expmv = Box::new(matexp_pade::PadeExpm::new(12));
-    let matexp_m = matexp_krylov::KrylovExpm::new(expmv, m, krylov_dim, tol, Some(iom));
-    let mut sys_solver = ode_epirk::EpirkIntegrator::<matexp_krylov::KrylovExpm>::new(
-        0.0,
-        y0.as_ref(),
-        "epi2".to_string(),
-        matexp_m,
-    )
-    .with_opt(String::from("tol_fdt"), 1e-8);
-
-    // output concentrations
-    let mut t_points: Vec<f64> = Vec::new();
-    let mut c0: Vec<f64> = Vec::new();
-    let mut c1: Vec<f64> = Vec::new();
-    let mut c2: Vec<f64> = Vec::new();
-
-    // step the solution forward
-    let mut t = 0.0;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let sys = TestBatemanFdSys::new();
+    let y0 = faer::mat![[0.001], [0.1], [1.0]];
     let dt = 5.0;
     let nsteps = 100;
-    for _i in 0..nsteps {
-        let y_new = sys_solver.step(&test_sys, dt).unwrap();
+    // EPI2 augments the three-species Jacobian with two phi-function columns.
+    let dim = y0.nrows() + 2;
+    let krylov = KrylovOptions::default()
+        .with_dense_method(DenseExpmMethod::Pade)
+        .with_m(dim)
+        .with_max_dim(dim)
+        .with_iom(dim)
+        .with_tol(1e-15);
+    let mut solver = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
+        .with_tol_fdt(-1.0) // autonomous system
+        .with_krylov(krylov)
+        .build()?;
 
-        t_points.push(t);
-        c0.push((&y_new).y[(0, 0)]);
-        c1.push((&y_new).y[(1, 0)]);
-        c2.push((&y_new).y[(2, 0)]);
-
-        sys_solver.accept_step(y_new);
-        t += dt;
+    let mut samples = Vec::with_capacity(nsteps);
+    for _ in 0..nsteps {
+        let step = solver.step(&sys, dt)?;
+        samples.push((step.t, step.y[(0, 0)], step.y[(1, 0)], step.y[(2, 0)]));
+        solver.accept_step(step);
     }
 
-    // print the results
     println!("t, x0, x1, x2");
-    for i in 0..nsteps {
-        println!("{:?}, {:?}, {:?}, {:?}", t_points[i], c0[i], c1[i], c2[i]);
+    for &(t, c0, c1, c2) in &samples {
+        println!("{t}, {c0:e}, {c1:e}, {c2:e}");
     }
 
     #[cfg(feature = "plot")]
-    plot_time_series(t_points.clone(), c0.clone(), c1.clone(), c2.clone());
+    plot_time_series(&samples)?;
+
+    solver.solver_stats().print();
+    Ok(())
 }
 
 #[cfg(feature = "plot")]
-fn plot_time_series(
-    t: Vec<f64>,
-    c0: Vec<f64>,
-    c1: Vec<f64>,
-    c2: Vec<f64>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn plot_time_series(samples: &[(f64, f64, f64, f64)]) -> std::io::Result<()> {
     // create plots
     let plots = vec![
         Plot::Line(
             LinePlot::new()
-                // iter() yeilds &T and into_iter yeilds T
-                .with_data(t.clone().into_iter().zip(c0.clone().into_iter()))
+                .with_data(samples.iter().map(|&(t, c0, _, _)| (t, c0)))
                 .with_color("steelblue")
                 .with_legend("c0"),
         ),
         Plot::Line(
             LinePlot::new()
-                .with_data(t.clone().into_iter().zip(c1.clone().into_iter()))
+                .with_data(samples.iter().map(|&(t, _, c1, _)| (t, c1)))
                 .with_color("crimson")
                 .with_legend("c1"),
         ),
         Plot::Line(
             LinePlot::new()
-                .with_data(t.clone().into_iter().zip(c2.clone().into_iter()))
+                .with_data(samples.iter().map(|&(t, _, _, c2)| (t, c2)))
                 .with_color("seagreen")
                 .with_legend("c2"),
         ),
@@ -100,10 +74,8 @@ fn plot_time_series(
         .with_log_x()
         .with_x_axis_min(0.1)
         .with_y_axis_min(1.0e-8)
-        .with_x_label("x")
-        .with_y_label("c");
+        .with_x_label("Time")
+        .with_y_label("Concentration");
     let svg = render_to_svg(plots, layout);
-    std::fs::write("ex_2.svg", svg)?;
-
-    Ok(())
+    std::fs::write("ex_2.svg", svg)
 }

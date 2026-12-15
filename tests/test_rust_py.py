@@ -12,10 +12,75 @@ from ormatex_py.progression.lotka_volterra import LotkaVolterra
 jax.config.update("jax_enable_x64", True)
 
 try:
-    from ormatex_py.ormatex import arnoldi_rs, integrate_wrapper_rs
+    from ormatex_py.ormatex import PySysWrapped, arnoldi_rs, integrate_wrapper_rs
     HAS_ORMATEX_RUST = True
 except ImportError:
     HAS_ORMATEX_RUST = False
+
+
+@pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")
+@pytest.mark.parametrize("method,nsteps,scale", [("bdf2", 2, 22/35), ("cn", 1, 7/9)])
+@pytest.mark.parametrize("solver_options", [
+    {},
+    {"lin_solver": "gmres", "tol_lin_abs": 1e-10, "tol_lin_rel": 0.0},
+    {"lin_solver": "BiCGSTAB", "tol_lin_abs": 0.0, "tol_lin_rel": 1e-10},
+])
+def test_implicit_rs_linear_solve(method, nsteps, scale, solver_options, capfd):
+    """Exercise the square Python Jacobian through both implicit steppers."""
+    class Decay:
+        def frhs(self, t, x):
+            return -x.ravel()
+
+        def fjac(self, t, x):
+            return self
+
+        def dim(self):
+            return 2
+
+        def matvec_npcompat(self, v):
+            return -v
+
+    x = np.array([[1.0], [2.0]])
+    states, times = integrate_wrapper_rs(PySysWrapped(Decay()), x, 0.0, 0.25, nsteps,
+                                        method=method, print_stats=True, **solver_options)
+    assert times[-1] == 0.25 * nsteps
+    np.testing.assert_allclose(states[-1], scale * x)
+    summary = capfd.readouterr().out
+    assert "Implicit solver statistics" in summary
+    assert f"{nsteps} attempted, {nsteps} accepted, 0 failed" in summary
+
+
+@pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")
+@pytest.mark.parametrize("options", [
+    {"tol_lin_abs": -1.0},
+    {"tol_lin_rel": -1.0},
+    {"tol_lin_abs": np.inf},
+    {"tol_lin_rel": np.nan},
+    {"tol_lin_abs": 0.0, "tol_lin_rel": 0.0},
+    {"tol_lin": 0.0},
+])
+def test_implicit_rs_rejects_invalid_linear_tolerances(options):
+    with pytest.raises(ValueError, match="linear tolerances"):
+        integrate_wrapper_rs(PySysWrapped(object()), np.ones((2, 1)), 0.0, 0.25, 1,
+                             method="bdf1", **options)
+
+
+@pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")
+def test_implicit_rs_high_level_solver_options():
+    # Exercise an SDIRK method previously missing from the Python method list.
+    sys = LotkaVolterra()
+    y0 = jnp.array([0.1, 0.2])
+    default = integrate(sys, y0, 0.0, 0.05, 2, "sdirk22_rs", tol_lin=1e-10)
+    alternate = integrate(sys, y0, 0.0, 0.05, 2, "sdirk22_rs", lin_solver="bicgstab",
+                          tol_lin_abs=1e-12, tol_lin_rel=1e-10, tol_lin=-1.0)
+    np.testing.assert_allclose(alternate.y, default.y, rtol=1e-8, atol=1e-12)
+
+
+@pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")
+def test_implicit_rs_rejects_unknown_linear_solver():
+    with pytest.raises(ValueError, match="unsupported implicit linear solver"):
+        integrate_wrapper_rs(PySysWrapped(object()), np.ones((2, 1)), 0.0, 0.25, 1,
+                             method="bdf1", lin_solver="unknown")
 
 
 @pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")

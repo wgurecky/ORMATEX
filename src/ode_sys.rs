@@ -38,10 +38,12 @@
 use crate::mat_utils::forward_difference_jvp;
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
-use faer::matrix_free::{LinOp, Precond};
+use faer::mat::AsMatMut;
+use faer::matrix_free::LinOp;
 use faer::prelude::*;
+use num_traits::{ConstOne, ConstZero};
 use reborrow::ReborrowMut;
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, ops::Neg};
 
 /// Error returned when a time integrator fails to produce a step.
 ///
@@ -155,14 +157,7 @@ fn extended_apply(
     if p == 0 {
         return;
     }
-    faer::linalg::matmul::matmul(
-        top,
-        faer::Accum::Add,
-        bmat,
-        rhs.get(n.., ..),
-        1.0,
-        Par::Seq,
-    );
+    faer::linalg::matmul::matmul(top, faer::Accum::Add, bmat, rhs.get(n.., ..), 1.0, Par::Seq);
     // K has ones only on its first superdiagonal.
     out.rb_mut()
         .get_mut(n..n + p - 1, ..)
@@ -170,9 +165,20 @@ fn extended_apply(
     out.rb_mut().row_mut(n + p - 1).fill(0.0);
 }
 
-
-/// Apply a linear operator to the columns of `q`, allocating the result and
-/// scratch space with faer's global parallelism setting.
+/// Apply a linear operator to a matrix or vector and return the result.
+///
+/// Convenience helper that allocates the output matrix (and uses faer's global
+/// parallelism setting), so it performs an extra allocation compared to calling
+/// `LinOp::apply` directly.
+///
+/// # Arguments
+///
+/// * `lop` - linear operator $A$
+/// * `q` - matrix or column vector to apply the operator to
+///
+/// # Returns
+///
+/// The product $A q$ as a new matrix with `lop.nrows()` rows and `q.ncols()` columns.
 pub fn apply_linop(lop: &dyn LinOp<f64>, q: MatRef<f64>) -> Mat<f64> {
     let mut out = faer::Mat::zeros(lop.nrows(), q.ncols());
     let par = faer::get_global_parallelism();
@@ -322,15 +328,8 @@ impl<'a> LinOp<f64> for ExtendedLinOp<'a> {
         );
     }
 
-    fn conj_apply(
-        &self,
-        _out: MatMut<'_, f64>,
-        _rhs: MatRef<'_, f64>,
-        _parallelism: Par,
-        _stack: &mut MemStack,
-    ) {
-        // Not implemented error!
-        panic!("Not Implemented");
+    fn conj_apply(&self, out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+        self.apply(out, rhs, par, stack);
     }
 }
 
@@ -458,159 +457,123 @@ impl<'a> LinOp<f64> for DynRefExtendedLinOp<'a> {
         );
     }
 
-    fn conj_apply(
-        &self,
-        _out: MatMut<'_, f64>,
-        _rhs: MatRef<'_, f64>,
-        _parallelism: Par,
-        _stack: &mut MemStack,
-    ) {
-        // Not implemented error!
-        panic!("Not Implemented");
+    fn conj_apply(&self, out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+        self.apply(out, rhs, par, stack);
     }
 }
 
-/// Wrapper to shift and scale a linear operator, optionally weighted by a mass matrix.
+/// Coefficients of the linear operator `mass * M + jacobian * J`.
 ///
-/// Computes one of:
+/// The implicit steppers use `f64`. Complex coefficients can describe a
+/// partial-fraction term with denominator `h * J - pole * M`:
 ///
-/// * $(\gamma M + s J) v$ when `gamma` is `Some` and `mass` is `Some`
-/// * $(\gamma I + s J) v$ when `gamma` is `Some` and `mass` is `None` (default)
-/// * $(s J) v$ when `gamma` is `None`
+/// ```
+/// use num_complex::Complex64;
+/// use ormatex::ode_sys::Shift;
 ///
-/// where `J` is the wrapped inner linear operator (the system Jacobian),
-/// `M` is an optional mass matrix supplied by `OdeSys::fmass`, `s` is the
-/// `scale` factor, and `gamma` is the `gamma` shift value.
-///
-/// Implicit integrators solve `(gamma*M + s*J)*delta = r`, so setting `scale = -dt*a_ii`
-/// and `gamma = 1` yields the standard `(M - dt*a_ii*J)` system.
-///
-/// The mass matrix only weights the shift term. It does not multiply $J$, and
-/// it is ignored when `gamma` is `None`. This operator is the exact Newton
-/// matrix for a residual $G(y) = M (y - y_{expl}) - \Delta t \thinspace a_{ii} f(t, y)$,
-/// which is what the implicit integrators in this crate use, see
-/// [`OdeSys::fmass`] and [`crate::ode_implicit`].
+/// let pole = Complex64::new(2.0, 3.0);
+/// let h = Complex64::new(0.25, 0.0);
+/// let shift = Shift { mass: -pole, jacobian: h };
+/// assert_eq!(shift.mass, Complex64::new(-2.0, -3.0));
+/// assert_eq!(Shift::implicit(pole).jacobian, -pole);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shift<T = f64> {
+    /// Coefficient of the mass matrix (identity when absent).
+    pub mass: T,
+    /// Signed coefficient of the right-hand-side Jacobian.
+    pub jacobian: T,
+}
+
+impl<T: ConstOne + ConstZero> Shift<T> {
+    /// An explicit stage's mass solve.
+    pub const MASS: Self = Self {
+        mass: T::ONE,
+        jacobian: T::ZERO,
+    };
+    /// An unshifted Newton solve.
+    pub const JACOBIAN: Self = Self {
+        mass: T::ZERO,
+        jacobian: T::ONE,
+    };
+}
+
+impl<T: ConstOne + Neg<Output = T>> Shift<T> {
+    /// `M - dt_a * J`, where `dt_a` includes the integration coefficient.
+    pub fn implicit(dt_a: T) -> Self {
+        Self {
+            mass: T::ONE,
+            jacobian: -dt_a,
+        }
+    }
+}
+
+/// A Newton operator that owns its Jacobian and borrows the stage's mass
+/// operator. The residual and every Newton iteration use the same `M(t)`.
+#[derive(Debug)]
 pub struct ShiftedLinOp<'a> {
-    inner_lop: Box<dyn LinOp<f64> + 'a>,
-    scale: f64,
-    gamma: Option<f64>,
-    /// Optional mass matrix M.  `None` falls back to the identity (current
-    /// behaviour unchanged).  When `Some`, the gamma shift uses `gamma*M*v`
-    /// instead of `gamma*I*v`.
-    mass: Option<Box<dyn LinOp<f64> + 'a>>,
+    jacobian: Box<dyn LinOp<f64> + 'a>,
+    mass: Option<&'a dyn LinOp<f64>>,
+    shift: Shift,
 }
 
 impl<'a> ShiftedLinOp<'a> {
-    /// Create a shifted and scaled operator.
-    ///
-    /// # Arguments
-    ///
-    /// * `inner_lop` - the wrapped operator $J$, typically the system Jacobian
-    /// * `scale` - scale factor $s$ applied to $J$
-    /// * `gamma` - shift factor $\gamma$; `None` disables the shift entirely
-    /// * `mass` - optional mass matrix $M$; `None` uses the identity
+    /// Form a linear combination of `jacobian` and `mass` (`None` means identity).
     pub fn new(
-        inner_lop: Box<dyn LinOp<f64> + 'a>,
-        scale: f64,
-        gamma: Option<f64>,
-        mass: Option<Box<dyn LinOp<f64> + 'a>>,
+        jacobian: Box<dyn LinOp<f64> + 'a>,
+        mass: Option<&'a dyn LinOp<f64>>,
+        shift: Shift,
     ) -> Self {
         Self {
-            inner_lop,
-            scale,
-            gamma,
-            mass,
-        }
-    }
-}
-
-impl<'a> fmt::Debug for ShiftedLinOp<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "scale={:?}, gamma={:?} \n", self.scale, self.gamma)
-    }
-}
-
-impl<'a> LinOp<f64> for ShiftedLinOp<'a> {
-    fn apply_scratch(&self, rhs_ncols: usize, parallelism: Par) -> StackReq {
-        let req = self.inner_lop.apply_scratch(rhs_ncols, parallelism);
-        // The two applications are sequential, so they can reuse the same
-        // workspace. An inactive mass operator does not need scratch.
-        match (self.gamma, self.mass.as_ref()) {
-            (Some(_), Some(mass)) => req.or(mass.apply_scratch(rhs_ncols, parallelism)),
-            _ => req,
+            jacobian,
+            mass: mass.filter(|_| shift.mass != 0.0),
+            shift,
         }
     }
 
-    /// Number of rows in the linop
+    /// Coefficients used by this operator, also passed to the linear solver.
+    pub fn shift(&self) -> Shift {
+        self.shift
+    }
+}
+
+impl LinOp<f64> for ShiftedLinOp<'_> {
     fn nrows(&self) -> usize {
-        self.inner_lop.nrows()
+        self.jacobian.nrows()
     }
-
-    /// Number of cols in the linop
     fn ncols(&self) -> usize {
-        self.inner_lop.ncols()
+        self.jacobian.ncols()
     }
 
-    /// Apply linear operator to vec or mat. Stores result in `out`.
-    ///
-    /// Computes `(gamma*M + s*J)*v`, reducing to `(gamma*I + s*J)*v` when `mass`
-    /// is `None` (unchanged from the previous identity-shift behaviour).
-    ///
-    /// # Arguments
-    ///
-    /// * `out` - output
-    /// * `rhs` - target to apply linop to
-    /// * `parallelism` - faer parallelism
-    /// * `stack` - faer scratch memory
-    fn apply(
-        &self,
-        mut out: MatMut<f64>,
-        rhs: MatRef<f64>,
-        parallelism: Par,
-        stack: &mut MemStack,
-    ) {
-        // s*J*v
-        self.inner_lop.apply(out.as_mut(), rhs, parallelism, stack);
-        out *= self.scale;
-
-        // gamma*M*v  or  gamma*v  (identity fallback)
-        match self.gamma {
-            Some(gamma) => {
-                match &self.mass {
-                    Some(mass_lop) => {
-                        // Allocate a temporary for M*v and accumulate gamma*M*v.
-                        let mut mv = faer::Mat::zeros(out.nrows(), rhs.ncols());
-                        mass_lop.apply(mv.as_mut(), rhs, parallelism, stack);
-                        out += faer::Scale(gamma) * mv.as_ref();
-                    }
-                    None => {
-                        // No mass matrix: gamma*I*v = gamma*v  (original behaviour).
-                        out += faer::Scale(gamma) * rhs.as_ref();
-                    }
-                }
-            }
-            _ => {}
+    fn apply_scratch(&self, cols: usize, par: Par) -> StackReq {
+        let jac = self.jacobian.apply_scratch(cols, par);
+        match self.mass {
+            Some(m) => jac.or(faer::linalg::temp_mat_scratch::<f64>(self.nrows(), cols)
+                .and(m.apply_scratch(cols, par))),
+            None => jac,
         }
     }
 
-    /// Apply transpose of the linear operator to vec or mat. Stores result in `out`.
-    ///
-    /// Not implemented, always panics.
-    ///
-    /// # Arguments
-    ///
-    /// * `out` - output
-    /// * `rhs` - target to apply linop to
-    /// * `parallelism` - faer parallelism
-    fn conj_apply(
-        &self,
-        _out: MatMut<'_, f64>,
-        _rhs: MatRef<'_, f64>,
-        _parallelism: Par,
-        _stack: &mut MemStack,
-    ) {
-        // Not implemented error!
-        panic!("Not Implemented");
+    fn apply(&self, mut out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+        if self.shift.jacobian == 0.0 {
+            out.fill(0.0);
+        } else {
+            self.jacobian.apply(out.rb_mut(), rhs, par, stack);
+            out *= self.shift.jacobian;
+        }
+        if let Some(mass) = self.mass {
+            let (mut mv, scratch) =
+                faer::linalg::temp_mat_zeroed::<f64, _, _>(self.nrows(), rhs.ncols(), stack);
+            let mut mv = mv.as_mat_mut();
+            mass.apply(mv.rb_mut(), rhs, par, scratch);
+            faer::zip!(out, mv.as_ref()).for_each(|faer::unzip!(y, v)| *y += self.shift.mass * *v);
+        } else if self.shift.mass != 0.0 {
+            faer::zip!(out, rhs).for_each(|faer::unzip!(y, v)| *y += self.shift.mass * *v);
+        }
+    }
+
+    fn conj_apply(&self, out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+        self.apply(out, rhs, par, stack);
     }
 }
 
@@ -667,8 +630,7 @@ impl<'a> LinOp<f64> for ScaledLinOp<'a> {
 
 /// Matrix-free finite difference Jacobian linear operator.
 ///
-/// Provides the operator $L = \gamma I + s J$ that can be applied to a vector
-/// as $L v$, where $J = \partial f / \partial x$ evaluated at the stored point
+/// The Jacobian $J = \partial f / \partial x$ evaluated at the stored point
 /// $(t, x)$ is never formed. Each product is approximated by a forward difference
 ///
 /// $$ J v \approx \frac{f(t, x + h v) - f(t, x)}{h},
@@ -677,16 +639,14 @@ impl<'a> LinOp<f64> for ScaledLinOp<'a> {
 ///
 /// One extra rhs evaluation is needed per nonzero direction. A zero direction
 /// returns a zero product. The mass matrix is not used by this operator.
-pub struct FdJacLinOp<'a> {
+pub struct FdJacLinOp<'a, S: OdeSys + ?Sized = dyn OdeSys + 'a> {
     t: f64,
     x: Mat<f64>,
-    frhs: &'a dyn OdeSys<'a>,
+    frhs: &'a S,
     frhs_x: Mat<f64>,
-    scale: f64,
-    gamma: Option<f64>,
 }
 
-impl<'a> FdJacLinOp<'a> {
+impl<'a, S: OdeSys + ?Sized> FdJacLinOp<'a, S> {
     /// Create a new finite difference based jacobian linear operator.
     ///
     /// Evaluates the system rhs once at $(t, x)$ and caches it.
@@ -696,24 +656,9 @@ impl<'a> FdJacLinOp<'a> {
     /// * `t` - time at which to evaluate the jacobian
     /// * `x` - current system state about which to evaluate the jacobian
     /// * `frhs` - system rhs
-    /// * `scale` - jacobian scale factor $s$
-    /// * `gamma` - jacobian shift factor $\gamma$; `None` for no shift
-    pub fn new(
-        t: f64,
-        x: Mat<f64>,
-        frhs: &'a dyn OdeSys<'a>,
-        scale: f64,
-        gamma: Option<f64>,
-    ) -> Self {
+    pub fn new(t: f64, x: Mat<f64>, frhs: &'a S) -> Self {
         let frhs_x = frhs.frhs(t, x.as_ref());
-        Self {
-            t,
-            x,
-            frhs,
-            frhs_x,
-            scale,
-            gamma,
-        }
+        Self { t, x, frhs, frhs_x }
     }
 
     /// Reset point about which to linearize.
@@ -729,20 +674,9 @@ impl<'a> FdJacLinOp<'a> {
         self.x = x;
         self.frhs_x = self.frhs.frhs(t, self.x.as_ref());
     }
-
-    /// Reset jacobian scale and diagonal shift.
-    ///
-    /// # Arguments
-    ///
-    /// * `scale` - jacobian scale factor $s$
-    /// * `gamma` - jacobian shift factor $\gamma$; `None` for no shift
-    pub fn set_scale(&mut self, scale: f64, gamma: Option<f64>) {
-        self.scale = scale;
-        self.gamma = gamma;
-    }
 }
 
-impl<'a> fmt::Debug for FdJacLinOp<'a> {
+impl<S: OdeSys + ?Sized> fmt::Debug for FdJacLinOp<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -752,7 +686,7 @@ impl<'a> fmt::Debug for FdJacLinOp<'a> {
     }
 }
 
-impl<'a> LinOp<f64> for FdJacLinOp<'a> {
+impl<S: OdeSys + ?Sized> LinOp<f64> for FdJacLinOp<'_, S> {
     fn apply_scratch(&self, rhs_ncols: usize, parallelism: Par) -> StackReq {
         let _ = parallelism;
         let _ = rhs_ncols;
@@ -770,10 +704,6 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
     }
 
     /// Apply linear operator to vec or mat. Stores result in `out`.
-    ///
-    /// Computes $(\gamma I + s J) v$ where $\gamma$ is a shift constant and $s$
-    /// is a scaling constant. By default, $s$ is 1 and there is no shift.
-    /// For example, implicit methods typically use $s < 0$ and $\gamma = 1$.
     ///
     /// # Arguments
     ///
@@ -794,38 +724,18 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
 
         for j in 0..out.ncols() {
             let direction = rhs.col(j).as_mat();
-            let mut j_v = forward_difference_jvp(
+            let j_v = forward_difference_jvp(
                 self.x.as_ref(),
                 direction,
                 self.frhs_x.as_ref(),
                 |perturbed| self.frhs.frhs(self.t, perturbed),
             );
-            j_v *= faer::Scale(self.scale);
-            if let Some(gamma) = self.gamma {
-                j_v += faer::Scale(gamma) * direction;
-            }
             out.as_mut().col_mut(j).copy_from(j_v.col(0));
         }
     }
 
-    /// Apply transpose of the linear operator to vec or mat. Stores result in `out`.
-    ///
-    /// Not implemented, always panics.
-    ///
-    /// # Arguments
-    ///
-    /// * `out` - output
-    /// * `rhs` - target to apply linop to
-    /// * `parallelism` - faer parallelism
-    fn conj_apply(
-        &self,
-        _out: MatMut<'_, f64>,
-        _rhs: MatRef<'_, f64>,
-        _parallelism: Par,
-        _stack: &mut MemStack,
-    ) {
-        // Not implemented error!
-        panic!("Not Implemented");
+    fn conj_apply(&self, out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
+        self.apply(out, rhs, par, stack);
     }
 }
 
@@ -839,26 +749,12 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
 /// (see [`OdeSys::frhs`]) and $M$ is an optional mass matrix (see
 /// [`OdeSys::fmass`]; the identity by default).
 ///
-/// Methods required from the implementor:
-///
-/// * [`OdeSys::frhs`] evaluates $f(t, y)$.
-/// * [`OdeSys::fjac`] returns the Jacobian $J = \partial f / \partial y$ at
-///   $(t, y)$ as a matrix-free linear operator. Use [`get_fd_jac`] for a finite
-///   difference approximation if an analytic Jacobian is not available.
-///
-/// Optional methods with default implementations:
-///
-/// * [`OdeSys::fmass`] returns the mass matrix $M$. Default: none (identity).
-/// * [`OdeSys::fjac_shifted`] returns the operator $\gamma M + s J$ used by
-///   implicit integrators. Default: built from `fjac` and `fmass`.
-/// * [`OdeSys::fprecond`] optionally supplies a right preconditioner for that
-///   operator or for an explicit-stage mass solve. Default: no preconditioner.
+/// Only [`OdeSys::frhs`] is required. Override [`OdeSys::fjac`] to provide an
+/// analytic Jacobian instead of finite differences, and [`OdeSys::fmass`]
+/// for a non-identity mass matrix. Returned operators may borrow the system.
 ///
 /// The implicit integrators support a mass matrix; the explicit and exponential
 /// integrators ignore it and integrate $y^\prime = f(t, y)$. See [`OdeSys::fmass`].
-///
-/// The trait requires `Sync + Send`. The lifetime parameter `'a` is the lifetime
-/// of the borrow of the system by the returned linear operators.
 ///
 /// State vectors are `faer` matrices with $n$ rows. Integrators use a single
 /// column.
@@ -867,26 +763,21 @@ impl<'a> LinOp<f64> for FdJacLinOp<'a> {
 ///
 /// A linear decay system $dy/dt = -k y$ using a finite difference Jacobian:
 ///
-/// ```ignore
+/// ```
 /// use faer::prelude::*;
-/// use faer::matrix_free::LinOp;
-/// use ormatex::ode_sys::{get_fd_jac, OdeSys};
+/// use ormatex::ode_sys::OdeSys;
 ///
 /// struct Decay {
 ///     k: f64,
 /// }
 ///
-/// impl<'a> OdeSys<'a> for Decay {
+/// impl OdeSys for Decay {
 ///     fn frhs(&self, _t: f64, x: MatRef<f64>) -> Mat<f64> {
 ///         Scale(-self.k) * x
 ///     }
-///
-///     fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-///         Box::new(get_fd_jac(self, t, x))
-///     }
 /// }
 /// ```
-pub trait OdeSys<'a>: Sync + Send {
+pub trait OdeSys: Sync + Send {
     /// Evaluate the right hand side $f(t, y)$ of the system.
     ///
     /// # Arguments
@@ -914,7 +805,9 @@ pub trait OdeSys<'a>: Sync + Send {
     /// # Returns
     ///
     /// A boxed linear operator $J$ that applies the Jacobian to vectors.
-    fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a>;
+    fn fjac(&self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
+        Box::new(FdJacLinOp::new(t, x.to_owned(), self))
+    }
 
     /// Optional mass matrix $M$ at time `t`.
     ///
@@ -943,98 +836,8 @@ pub trait OdeSys<'a>: Sync + Send {
     /// # Returns
     ///
     /// `Some(M)` as a boxed linear operator, or `None` for the identity.
-    fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+    fn fmass(&self, _t: f64) -> Option<Box<dyn LinOp<f64> + '_>> {
         None
-    }
-
-    /// Return the shifted and scaled operator $W = \gamma M + s J$.
-    ///
-    /// Implicit integrators use $\gamma = 1$ and $s = -\Delta t \thinspace a_{ii}$ so
-    /// that $W = M - \Delta t \thinspace a_{ii} J$ is the Newton matrix of the residual
-    /// $M (Y - Y_{expl}) - \Delta t \thinspace a_{ii} f(t, Y)$.
-    ///
-    /// If no mass matrix is supplied by [`OdeSys::fmass`], this is
-    /// $\gamma I + s J$. If `gamma` is `None` the shift is omitted and the
-    /// operator is $s J$. The default implementation wraps [`OdeSys::fjac`]
-    /// and [`OdeSys::fmass`] in a [`ShiftedLinOp`].
-    ///
-    /// # Arguments
-    ///
-    /// * `t` - the current time
-    /// * `x` - the current state
-    /// * `scale` - scale factor $s$ applied to the Jacobian
-    /// * `gamma` - shift factor $\gamma$, or `None` for no shift
-    ///
-    /// # Returns
-    ///
-    /// The operator $W$.
-    fn fjac_shifted<'b>(
-        &'a self,
-        t: f64,
-        x: MatRef<'b, f64>,
-        scale: f64,
-        gamma: Option<f64>,
-    ) -> ShiftedLinOp<'a> {
-        ShiftedLinOp::new(self.fjac(t, x), scale, gamma, self.fmass(t))
-    }
-
-    /// Optionally construct a right preconditioner at $(t, x)$ for
-    /// $W = \gamma M + s J(t, x)$, with the same `scale` and `gamma` as
-    /// [`Self::fjac_shifted`]. The mass matrix defaults to the identity, and
-    /// `gamma = None` omits the shift. An explicit stage in a DIRK integrator
-    /// with a mass matrix requests `scale = 0.0` and `gamma = Some(1.0)` for $M$.
-    ///
-    /// Return `Ok(None)` to solve without preconditioning. A returned
-    /// [`Precond`] must be square, match the state dimension, and apply a fixed,
-    /// nonsingular approximation of $W^{-1}$ throughout one GMRES solve. It may
-    /// borrow the system; any data it needs from `x` must be owned. Setup is
-    /// requested once per Newton linear solve or explicit-stage mass solve.
-    ///
-    /// # Errors
-    ///
-    /// Return a [`StepError`] if preconditioner setup fails.
-    ///
-    /// # Example
-    ///
-    /// Jacobi preconditioning for a diagonal decay system, with $M = I$:
-    ///
-    /// ```
-    /// use faer::matrix_free::{LinOp, Precond};
-    /// use faer::prelude::*;
-    /// use ormatex::ode_sys::{OdeSys, StepError};
-    ///
-    /// struct Decay { rates: Col<f64> }
-    ///
-    /// impl<'a> OdeSys<'a> for Decay {
-    ///     fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
-    ///         Mat::from_fn(x.nrows(), 1, |i, _| -self.rates[i] * x[(i, 0)])
-    ///     }
-    ///
-    ///     fn fjac(&'a self, _t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
-    ///         Box::new(self.rates.map(|rate| -*rate).into_diagonal())
-    ///     }
-    ///
-    ///     fn fprecond(
-    ///         &'a self, _t: f64, _x: MatRef<'_, f64>, scale: f64, gamma: Option<f64>,
-    ///     ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
-    ///         let inverse_diagonal = self.rates.map(|rate| {
-    ///             (gamma.unwrap_or(0.0) - scale * rate).recip()
-    ///         });
-    ///         if inverse_diagonal.as_ref().iter().any(|value| !value.is_finite() || *value == 0.0) {
-    ///             return Err(StepError { error_code: 2, msg: "invalid Jacobi diagonal".into() });
-    ///         }
-    ///         Ok(Some(Box::new(inverse_diagonal.into_diagonal())))
-    ///     }
-    /// }
-    /// ```
-    fn fprecond<'b>(
-        &'a self,
-        _t: f64,
-        _x: MatRef<'b, f64>,
-        _scale: f64,
-        _gamma: Option<f64>,
-    ) -> Result<Option<Box<dyn Precond<f64> + 'a>>, StepError> {
-        Ok(None)
     }
 }
 
@@ -1048,11 +851,9 @@ pub trait OdeSys<'a>: Sync + Send {
 /// * `sys` - the ODE system
 /// * `t` - time at which to evaluate the jacobian
 /// * `x` - state about which to linearize
-pub fn get_fd_jac<'a>(sys: &'a dyn OdeSys<'a>, t: f64, x: MatRef<f64>) -> FdJacLinOp<'a> {
-    // sys.fjac(t, x)
-    FdJacLinOp::new(t, x.to_owned(), sys, 1.0, None)
+pub fn get_fd_jac<'a>(sys: &'a dyn OdeSys, t: f64, x: MatRef<f64>) -> FdJacLinOp<'a> {
+    FdJacLinOp::new(t, x.to_owned(), sys)
 }
-
 
 #[cfg(test)]
 mod test_fd_jac {
@@ -1063,20 +864,18 @@ mod test_fd_jac {
         evaluations: AtomicUsize,
     }
 
-    impl<'a> OdeSys<'a> for LinearSys {
+    impl OdeSys for LinearSys {
         fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
             self.evaluations.fetch_add(1, Ordering::Relaxed);
             faer::mat![[2.0 * x[(0, 0)]], [-x[(1, 0)]]]
-        }
-
-        fn fjac(&'a self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
-            Box::new(get_fd_jac(self, t, x))
         }
     }
 
     #[test]
     fn fd_jac_handles_zero_state_and_scaled_directions() {
-        let sys = LinearSys { evaluations: AtomicUsize::new(0) };
+        let sys = LinearSys {
+            evaluations: AtomicUsize::new(0),
+        };
         let zero = faer::mat![[0.0], [0.0]];
         let mut jac = get_fd_jac(&sys, 0.0, zero.as_ref());
         let tiny = f64::MIN_POSITIVE * 0.125;
@@ -1089,7 +888,14 @@ mod test_fd_jac {
         }
 
         jac.set_op_x(1.0, faer::mat![[1.0], [-2.0]]);
-        jac.set_scale(2.0, Some(3.0));
+        let jac = ShiftedLinOp::new(
+            Box::new(jac),
+            None,
+            Shift {
+                mass: 3.0,
+                jacobian: 2.0,
+            },
+        );
         let product = apply_linop(&jac, directions.as_ref().get(.., 0..2));
         assert_eq!(sys.evaluations.load(Ordering::Relaxed), 6);
         assert_eq!(product, faer::mat![[0.0, 7.0], [0.0, -0.5]]);

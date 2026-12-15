@@ -135,7 +135,7 @@ impl ExplicitIntegratorBuilder {
     /// Currently no validation is performed, so this always returns `Ok`.
     /// The `Result` return type is kept for consistency with the other
     /// integrator builders.
-    pub fn build(&self) -> Result<BuiltIntegrator, IntegratorBuildError> {
+    pub fn build(&self) -> Result<BuiltIntegrator<'static>, IntegratorBuildError> {
         Ok(Box::new(RkIntegrator::new(
             self.t0,
             self.y0.as_ref(),

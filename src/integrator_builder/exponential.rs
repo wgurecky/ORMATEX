@@ -66,7 +66,7 @@ use crate::ode_epirk::EpirkIntegrator;
 use crate::ode_exprb::ExprbIntegrator;
 
 use crate::integrator_builder::{
-    nonnegative_f64, positive_f64, BuiltIntegrator, IntegratorBuildError,
+    nonnegative_f64, positive_f64, BuiltExponentialIntegrator, IntegratorBuildError,
 };
 
 /// Exponential time integration methods available from
@@ -1008,7 +1008,8 @@ impl ExponentialIntegratorBuilder {
     ///
     /// # Returns
     ///
-    /// A boxed [`crate::ode_exprb::ExprbIntegrator`] for `Exprb3`, or a boxed
+    /// A [`BuiltExponentialIntegrator`] with access to `solver_stats()`: a boxed
+    /// [`crate::ode_exprb::ExprbIntegrator`] for `Exprb3`, or a boxed
     /// [`crate::ode_epirk::EpirkIntegrator`] for `Epi2`, `Exprb2` and `Epi3`,
     /// using the selected evaluator.
     ///
@@ -1025,7 +1026,7 @@ impl ExponentialIntegratorBuilder {
     ///   and non-negative or `safety_factor` is not finite and positive, or
     /// * for a Taylor evaluator: `tol` is not finite and positive, `m` is 0,
     ///   or the bounds `a`, `b`, `c` are not finite, `a > b` or `c < 0`.
-    pub fn build(&self) -> Result<BuiltIntegrator, IntegratorBuildError> {
+    pub fn build(&self) -> Result<BuiltExponentialIntegrator, IntegratorBuildError> {
         if !self.tol_fdt.is_finite() {
             return Err(IntegratorBuildError::new("tol_fdt must be finite"));
         }
@@ -1040,12 +1041,12 @@ impl ExponentialIntegratorBuilder {
     }
 
     /// Construct the integrator around an already constructed evaluator.
-    fn build_with<T>(&self, evaluator: T) -> Result<BuiltIntegrator, IntegratorBuildError>
+    fn build_with<T>(&self, evaluator: T) -> Result<BuiltExponentialIntegrator, IntegratorBuildError>
     where
         T: LinOpPhikvEvaluator + 'static,
     {
         let method = self.method.name().to_string();
-        let solver: BuiltIntegrator = match self.method {
+        let solver: BuiltExponentialIntegrator = match self.method {
             ExponentialMethod::Exprb3 => Box::new(
                 ExprbIntegrator::new(self.t0, self.y0.as_ref(), method, evaluator)
                     .with_opt(String::from("tol_fdt"), self.tol_fdt),
@@ -1085,6 +1086,9 @@ mod tests {
             let step = solver.step(&sys, 0.01).unwrap();
             solver.accept_step(step);
             assert_eq!(solver.time(), 0.01);
+            // Builder defaults include the extra RHS call for the time derivative.
+            let stats = solver.solver_stats();
+            assert_eq!(stats.rhs_evaluations, if method == ExponentialMethod::Exprb3 { 3 } else { 2 });
         }
 
         for evaluator in [

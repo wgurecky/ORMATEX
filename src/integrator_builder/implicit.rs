@@ -32,9 +32,10 @@ use std::str::FromStr;
 
 use faer::prelude::*;
 
-use crate::ode_implicit::{BdfIntegrator, DirkIntegrator};
-use crate::integrator_builder::{BuiltIntegrator, IntegratorBuildError};
+use crate::integrator_builder::{BuiltImplicitIntegrator, IntegratorBuildError};
+use crate::linear_solver::{LinearSolver, PreconditionerProvider};
 use crate::newton::NewtonOptions;
+use crate::ode_implicit::{BdfIntegrator, DirkIntegrator};
 use crate::tableau_implicit::ImplicitBT;
 
 /// Implicit methods available from [`ImplicitIntegratorBuilder`].
@@ -100,13 +101,44 @@ impl FromStr for ImplicitMethod {
 /// Builder for implicit (BDF and DIRK/SDIRK) integrators.
 ///
 /// Holds the initial condition, method choice, and Newton-Krylov solver
-/// options. Construct the integrator with
-/// [`ImplicitIntegratorBuilder::build`].
-pub struct ImplicitIntegratorBuilder {
+/// options. By default the solver is unpreconditioned GMRES. Use
+/// [`Self::with_precond`] and [`Self::with_lin_solver`] in either order.
+/// The backend and provider can borrow discretization data for `'a`; `y0` is copied.
+///
+/// ```
+/// use ormatex::integrator_builder::{ImplicitIntegratorBuilder, ImplicitMethod};
+/// use ormatex::linear_solver::{BicgstabSolver, FixedPrecond};
+/// use ormatex::ode_sys::OdeSys;
+/// use faer::prelude::*;
+///
+/// struct Decay;
+/// impl OdeSys for Decay {
+///     fn frhs(&self, _: f64, x: MatRef<f64>) -> Mat<f64> {
+///         faer::mat![[-x[(0, 0)]], [-4.0 * x[(1, 0)]]]
+///     }
+/// }
+/// let y0 = faer::mat![[1.0], [1.0]];
+/// // Inverse diagonal of I - dt * J for backward Euler with dt = 0.25.
+/// let inverse = faer::col![0.8, 0.5].into_diagonal();
+/// let mut solver = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf1)
+///     .with_lin_solver(BicgstabSolver::default())
+///     .with_precond(FixedPrecond(&inverse))
+///     .build().unwrap();
+/// let step = solver.step(&Decay, 0.25).unwrap();
+/// assert!((step.y[(1, 0)] - 0.5).abs() < 1e-8);
+/// solver.accept_step(step);
+/// // Remove the provider, keeping BiCGSTAB and the accepted state.
+/// solver.set_precond(None).unwrap();
+/// solver.solver_stats().print();
+/// assert_eq!(solver.time(), 0.25);
+/// ```
+pub struct ImplicitIntegratorBuilder<'a> {
     t0: f64,
     y0: Mat<f64>,
     method: ImplicitMethod,
     newton_options: NewtonOptions,
+    precond: Option<Box<dyn PreconditionerProvider + 'a>>,
+    linear_solver: Option<Box<dyn LinearSolver<'a> + 'a>>,
 }
 
 #[cfg(test)]
@@ -118,25 +150,34 @@ mod tests {
 
     #[test]
     fn parses_implicit_aliases() {
-        assert_eq!(ImplicitMethod::from_str("backeuler"), Ok(ImplicitMethod::Bdf1));
-        assert_eq!(ImplicitMethod::from_str("implicit_euler"), Ok(ImplicitMethod::Bdf1));
-        assert_eq!(ImplicitMethod::from_str("CN"), Ok(ImplicitMethod::CrankNicolson));
+        assert_eq!(
+            ImplicitMethod::from_str("backeuler"),
+            Ok(ImplicitMethod::Bdf1)
+        );
+        assert_eq!(
+            ImplicitMethod::from_str("implicit_euler"),
+            Ok(ImplicitMethod::Bdf1)
+        );
+        assert_eq!(
+            ImplicitMethod::from_str("CN"),
+            Ok(ImplicitMethod::CrankNicolson)
+        );
     }
 
     // With y0 = 9 and dt = 1 the first BDF stage residual is sqrt(y) - 1.
     struct DampedEulerSys;
 
-    impl<'a> OdeSys<'a> for DampedEulerSys {
+    impl OdeSys for DampedEulerSys {
         fn frhs(&self, _t: f64, x: MatRef<'_, f64>) -> Mat<f64> {
             let y = x[(0, 0)];
             faer::mat![[2.0 * (y - 9.0) - (y.sqrt() - 1.0)]]
         }
 
-        fn fjac(&'a self, _t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + 'a> {
+        fn fjac(&self, _t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
             Box::new(faer::mat![[2.0 - 0.5 / x[(0, 0)].sqrt()]])
         }
 
-        fn fmass(&'a self, _t: f64) -> Option<Box<dyn LinOp<f64> + 'a>> {
+        fn fmass(&self, _t: f64) -> Option<Box<dyn LinOp<f64> + '_>> {
             Some(Box::new(faer::mat![[2.0]]))
         }
     }
@@ -144,13 +185,13 @@ mod tests {
     #[test]
     fn configures_backtracking_for_bdf2_bootstrap() {
         let y0 = faer::mat![[9.0]];
-        let builder = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf2);
-        let mut full_steps = builder.build().unwrap();
+        let builder = || ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf2);
+        let mut full_steps = builder().build().unwrap();
         assert!(full_steps.step(&DampedEulerSys, 1.0).is_err());
         assert_eq!(full_steps.time(), 0.0);
         assert_eq!(full_steps.state(), y0);
 
-        let mut damped = builder
+        let mut damped = builder()
             .with_newton_options(NewtonOptions {
                 line_search: Some(BacktrackingOptions::default()),
                 ..NewtonOptions::default()
@@ -162,7 +203,7 @@ mod tests {
     }
 }
 
-impl ImplicitIntegratorBuilder {
+impl<'a> ImplicitIntegratorBuilder<'a> {
     /// Create a builder for an implicit integrator with default [`NewtonOptions`].
     ///
     /// # Arguments
@@ -176,6 +217,8 @@ impl ImplicitIntegratorBuilder {
             y0: y0.to_owned(),
             method,
             newton_options: NewtonOptions::default(),
+            precond: None,
+            linear_solver: None,
         }
     }
 
@@ -186,46 +229,69 @@ impl ImplicitIntegratorBuilder {
         self
     }
 
+    /// Install a right preconditioner on the selected backend at build time.
+    /// Overrides a provider configured directly on the backend.
+    pub fn with_precond(mut self, provider: impl PreconditionerProvider + 'a) -> Self {
+        self.precond = Some(Box::new(provider));
+        self
+    }
+
+    /// Supply a solver for both Newton corrections and mass solves, e.g.
+    /// [`crate::linear_solver::BicgstabSolver`].
+    pub fn with_lin_solver(mut self, solver: impl LinearSolver<'a> + 'a) -> Self {
+        self.linear_solver = Some(Box::new(solver));
+        self
+    }
+
     /// Construct the integrator.
     ///
     /// # Returns
     ///
-    /// A boxed [`crate::ode_implicit::BdfIntegrator`] for `Bdf1` and `Bdf2`,
-    /// or a boxed [`crate::ode_implicit::DirkIntegrator`] with the matching
-    /// Butcher tableau for the other methods.
+    /// A [`BuiltImplicitIntegrator`] with runtime access to `set_lin_solver`
+    /// and `set_precond`. It can be coerced to [`crate::integrator_builder::BuiltIntegrator`]
+    /// when only the common stepping interface is needed.
     ///
     /// # Errors
     ///
-    /// Returns an [`IntegratorBuildError`] if the Newton options are invalid.
-    pub fn build(&self) -> Result<BuiltIntegrator, IntegratorBuildError> {
-        self.newton_options.validate().map_err(IntegratorBuildError::new)?;
-
-        match self.method {
-            ImplicitMethod::Bdf1 | ImplicitMethod::Bdf2 => Ok(Box::new(BdfIntegrator::new(
+    /// Returns an [`IntegratorBuildError`] for invalid Newton options or if
+    /// the selected backend rejects the requested preconditioner.
+    pub fn build(self) -> Result<BuiltImplicitIntegrator<'a>, IntegratorBuildError> {
+        self.newton_options
+            .validate()
+            .map_err(IntegratorBuildError::new)?;
+        let bdf = |order| {
+            Box::new(BdfIntegrator::new(
                 self.t0,
                 self.y0.as_ref(),
-                match self.method {
-                    ImplicitMethod::Bdf1 => 1,
-                    ImplicitMethod::Bdf2 => 2,
-                    _ => unreachable!(),
-                },
+                order,
                 self.newton_options,
-            ))),
-            ImplicitMethod::CrankNicolson => self.build_dirk(ImplicitBT::crank_nicolson()),
-            ImplicitMethod::Sdirk22 => self.build_dirk(ImplicitBT::sdirk22()),
-            ImplicitMethod::Sdirk32 => self.build_dirk(ImplicitBT::sdirk32()),
-            ImplicitMethod::Sdirk32Norsett => self.build_dirk(ImplicitBT::sdirk32_norsett()),
-            ImplicitMethod::Sdirk33 => self.build_dirk(ImplicitBT::sdirk33()),
+            ))
+        };
+        let dirk = |bt| {
+            Box::new(DirkIntegrator::new(
+                self.t0,
+                self.y0.as_ref(),
+                bt,
+                self.newton_options,
+            ))
+        };
+        let mut integrator: BuiltImplicitIntegrator<'a> = match self.method {
+            ImplicitMethod::Bdf1 => bdf(1),
+            ImplicitMethod::Bdf2 => bdf(2),
+            ImplicitMethod::CrankNicolson => dirk(ImplicitBT::crank_nicolson()),
+            ImplicitMethod::Sdirk22 => dirk(ImplicitBT::sdirk22()),
+            ImplicitMethod::Sdirk32 => dirk(ImplicitBT::sdirk32()),
+            ImplicitMethod::Sdirk32Norsett => dirk(ImplicitBT::sdirk32_norsett()),
+            ImplicitMethod::Sdirk33 => dirk(ImplicitBT::sdirk33()),
+        };
+        if let Some(solver) = self.linear_solver {
+            integrator.set_lin_solver(solver);
         }
-    }
-
-    /// Construct a DIRK integrator from a Butcher tableau.
-    fn build_dirk(&self, tableau: ImplicitBT) -> Result<BuiltIntegrator, IntegratorBuildError> {
-        Ok(Box::new(DirkIntegrator::new(
-            self.t0,
-            self.y0.as_ref(),
-            tableau,
-            self.newton_options,
-        )))
+        if let Some(provider) = self.precond {
+            integrator
+                .set_precond(Some(provider))
+                .map_err(|err| IntegratorBuildError::new(err.msg))?;
+        }
+        Ok(integrator)
     }
 }

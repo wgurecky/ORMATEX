@@ -20,97 +20,67 @@ use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::marker::PhantomData;
 
 /// Test system with quadratic rhs $f(x) = x x - 1$, with zeros at $x = \pm 1$ (intended for 1x1 states).
-pub struct TestQuadSys<'a> {
+pub struct TestQuadSys {
     _sys_x: Mat<f64>,
-    phantom: PhantomData<&'a ()>,
 }
-impl<'a> TestQuadSys<'a> {
+impl TestQuadSys {
     /// Create the system from a state matrix (stored but not used by the rhs).
     pub fn new(sys_x: Mat<f64>) -> Self {
-        Self {
-            _sys_x: sys_x,
-            phantom: Default::default(),
-        }
+        Self { _sys_x: sys_x }
     }
 }
-impl<'a> OdeSys<'a> for TestQuadSys<'a> {
+impl OdeSys for TestQuadSys {
     // define nonlin fn
     fn frhs(&self, _t: f64, x: MatRef<f64>) -> Mat<f64> {
         // x^2 - 1  has zeros a -1, 1
         x.as_ref() * x.as_ref() - faer::Mat::full(x.nrows(), x.ncols(), 1.0)
     }
-
-    // define jacobian of nonlinear fn
-    fn fjac(&'a self, t: f64, x: MatRef<f64>) -> Box<dyn LinOp<f64> + 'a> {
-        // let my_fd_jac = FdJacLinOp::new(1.0, x.to_owned(), self, 1.0, None);
-        // Box::new(my_fd_jac)
-        Box::new(get_fd_jac(self, t, x))
-    }
 }
 
 /// Lotka-Volterra system ([`lv_sys_rhs`]) with a finite difference Jacobian.
-pub struct TestLvFdSys<'a> {
-    phantom: PhantomData<&'a ()>,
-}
-impl<'a> TestLvFdSys<'a> {
+pub struct TestLvFdSys;
+impl TestLvFdSys {
     /// Create the Lotka-Volterra system.
     pub fn new() -> Self {
-        Self {
-            phantom: Default::default(),
-        }
+        Self
     }
 }
-impl<'a> OdeSys<'a> for TestLvFdSys<'a> {
+impl OdeSys for TestLvFdSys {
     fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
         lv_sys_rhs(t, x)
-    }
-    fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-        Box::new(get_fd_jac(self, t, x))
     }
 }
 
 /// Lotka-Volterra system ([`lv_sys_rhs`]) with the exact Jacobian [`lv_sys_jac`].
-pub struct TestLvSys<'a> {
-    phantom: PhantomData<&'a ()>,
-}
-impl<'a> TestLvSys<'a> {
+pub struct TestLvSys;
+impl TestLvSys {
     /// Create the Lotka-Volterra system.
     pub fn new() -> Self {
-        Self {
-            phantom: Default::default(),
-        }
+        Self
     }
 }
-impl<'a> OdeSys<'a> for TestLvSys<'a> {
+impl OdeSys for TestLvSys {
     fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
         lv_sys_rhs(t, x)
     }
-    fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
+    fn fjac(&self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
         Box::new(lv_sys_jac(t, x))
     }
 }
 
 /// Linear Bateman-type system ([`bateman_sys_rhs`]) with a finite difference Jacobian.
-pub struct TestBatemanFdSys<'a> {
-    phantom: PhantomData<&'a ()>,
-}
-impl<'a> TestBatemanFdSys<'a> {
+pub struct TestBatemanFdSys;
+impl TestBatemanFdSys {
     /// Create the Bateman system.
     pub fn new() -> Self {
-        Self {
-            phantom: Default::default(),
-        }
+        Self
     }
 }
-impl<'a> OdeSys<'a> for TestBatemanFdSys<'a> {
+impl OdeSys for TestBatemanFdSys {
     fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
         bateman_sys_rhs(t, x)
-    }
-    fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-        Box::new(get_fd_jac(self, t, x))
     }
 }
 

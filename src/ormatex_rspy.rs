@@ -52,8 +52,9 @@ use crate::matexp_leja::{complex_diag_leja_phikv_fitted, complex_diag_leja_phikv
 use crate::matexp_pade::{phi_ext, PadeExpm};
 use crate::matexp_traits::DensePhikvEvaluator;
 use crate::newton::NewtonOptions;
+use crate::linear_solver::BicgstabSolver;
 use crate::integrator_builder::{
-    DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
+    BuiltIntegrator, DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
     ExplicitIntegratorBuilder, ExplicitMethod, ImplicitIntegratorBuilder, ImplicitMethod,
     KrylovOptions, LejaDdMethod, LejaOptions, LejaSpectrum, TaylorOptions,
 };
@@ -86,8 +87,8 @@ impl PySysWrapped {
 /// Rust `LinOp` wrapping a python (JAX-based) Jacobian linear operator.
 ///
 /// The python object must provide `dim()`, the operator dimension, and
-/// `matvec_npcompat(x)`, the matrix-vector product on a 1D numpy array. Only
-/// square operators and `apply` are supported; `conj_apply` panics.
+/// `matvec_npcompat(x)`, the matrix-vector product on a 1D numpy array.
+/// Jacobians are real and square.
 #[pyclass]
 pub struct PyJaxJacLinOp {
     /// inner linop def in python
@@ -160,20 +161,19 @@ impl LinOp<f64> for PyJaxJacLinOp {
 
     fn conj_apply(
         &self,
-        _out: MatMut<'_, f64>,
-        _rhs: MatRef<'_, f64>,
-        _parallelism: Par,
-        _stack: &mut MemStack,
+        out: MatMut<'_, f64>,
+        rhs: MatRef<'_, f64>,
+        parallelism: Par,
+        stack: &mut MemStack,
     ) {
-        // Not implented error!
-        panic!("Not Implemented");
+        self.apply(out, rhs, parallelism, stack);
     }
 }
 
 /// Implement required OdeSys interface for interop
 /// with Rust ormatex integrators.  Calls the
 /// python implementations via pyO3 obj.call_method()
-impl OdeSys<'_> for PySysWrapped {
+impl OdeSys for PySysWrapped {
     fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
         Python::attach(|py| {
             // convert x to numpy array
@@ -191,8 +191,7 @@ impl OdeSys<'_> for PySysWrapped {
         })
     }
 
-    fn fjac<'b>(&'_ self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + '_> {
-        // Box::new(get_fd_jac(self, t, x))
+    fn fjac(&self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
         Python::attach(|py| {
             // convert x to numpy array
             let x_ndarray = x.into_ndarray().to_owned();
@@ -242,9 +241,7 @@ where
 /// * `t0` - initial time
 /// * `dt` - fixed time step size
 /// * `nsteps` - number of steps
-/// * `**kwds` - options, all optional (defaults in parentheses). A value that
-///   cannot be converted to the expected type silently falls back to its
-///   default.
+/// * `**kwds` - options, all optional (defaults in parentheses).
 ///
 /// Options:
 ///
@@ -253,7 +250,12 @@ where
 ///   insensitive), for example `rk4`, `bdf2`, `cn`, `sdirk33`, `epi3`, `exprb3`
 /// * `osteps` - output every `osteps` steps (1); must be greater than 0
 /// * `logging` - write a log file with `init_logger` (False)
-/// * `tol_lin`, `tol_nlin` - implicit method linear and Newton tolerances (1e-8)
+/// * `print_stats` - print an implicit or exponential solver summary at the end (False)
+/// * `lin_solver` - implicit linear solver: `gmres` (default) or `bicgstab`
+/// * `tol_lin_abs` - absolute linear residual tolerance (0.0)
+/// * `tol_lin_rel` - linear tolerance relative to the RHS norm (1e-8).
+///   `tol_lin` is accepted when `tol_lin_rel` is absent.
+/// * `tol_nlin` - absolute Newton residual tolerance (1e-8)
 /// * `tol_fdt` - exponential methods, nonautonomous correction threshold (1e-8)
 /// * `phi_method` - exponential methods, evaluator: `krylov`, `leja` or `taylor` (`krylov`)
 /// * `tol` - evaluator tolerance (1e-8)
@@ -269,6 +271,8 @@ where
 /// * `spec_tol`, `spec_iter`, `spec_saftey_factor` - adaptive Leja spectrum
 ///   options (1e-8, 20, 1.05)
 ///
+/// Implicit linear solves use `max(tol_lin_abs, tol_lin_rel * ||rhs||_2)`.
+/// Both tolerances must be finite and nonnegative, and at least one positive.
 /// Raises `ValueError` for an unknown method or option value, an invalid
 /// configuration, or a failed time step.
 #[pyfunction]
@@ -297,10 +301,6 @@ fn integrate_wrapper_rs<'py>(
         get_val_or_default(py, &kd_hash, String::from("tol_fdt"), 1e-8);
     let tol: f64 =
         get_val_or_default(py, &kd_hash, String::from("tol"), 1e-8);
-    let tol_lin: f64 =
-        get_val_or_default(py, &kd_hash, String::from("tol_lin"), 1e-8);
-    let tol_nlin: f64 =
-        get_val_or_default(py, &kd_hash, String::from("tol_nlin"), 1e-8);
     let m_default: usize =
         get_val_or_default(py, &kd_hash, String::from("max_krylov_dim"), 100);
     let m: usize =
@@ -342,19 +342,36 @@ fn integrate_wrapper_rs<'py>(
     let y0_mat = y0.into_faer();
 
     // setup the solver
-    let solver = if let Ok(explicit_method) = ExplicitMethod::from_str(&method) {
+    let mut solver: BuiltIntegrator<'_> = if let Ok(explicit_method) = ExplicitMethod::from_str(&method) {
         ExplicitIntegratorBuilder::new(t0, y0_mat, explicit_method)
             .build()
             .map_err(|err| PyValueError::new_err(err.to_string()))?
     } else if let Ok(implicit_method) = ImplicitMethod::from_str(&method) {
-        ImplicitIntegratorBuilder::new(t0, y0_mat, implicit_method)
-            .with_newton_options(NewtonOptions {
-                linear_rtol: tol_lin,
-                residual_atol: tol_nlin,
-                ..NewtonOptions::default()
-            })
-            .build()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?
+        // Inherit the Rust solver defaults and validate overrides in the builder.
+        let mut options = NewtonOptions::default();
+        if let Some(value) = kd_hash.get("tol_lin_abs") {
+            options.linear.atol = value.extract(py)?;
+        }
+        if let Some(value) = kd_hash.get("tol_lin_rel").or_else(|| kd_hash.get("tol_lin")) {
+            options.linear.rtol = value.extract(py)?;
+        }
+        if let Some(value) = kd_hash.get("tol_nlin") {
+            options.residual_atol = value.extract(py)?;
+        }
+        let builder = ImplicitIntegratorBuilder::new(t0, y0_mat, implicit_method)
+            .with_newton_options(options);
+        let lin_solver = match kd_hash.get("lin_solver") {
+            Some(value) => value.extract::<String>(py)?,
+            None => "gmres".to_owned(),
+        };
+        let builder = match lin_solver.to_ascii_lowercase().as_str() {
+            "gmres" => builder,
+            "bicgstab" => builder.with_lin_solver(BicgstabSolver::default()),
+            _ => return Err(PyValueError::new_err(format!(
+                "unsupported implicit linear solver: {lin_solver}; expected gmres or bicgstab"
+            ))),
+        };
+        builder.build().map_err(|err| PyValueError::new_err(err.to_string()))?
     } else if let Ok(exponential_method) = ExponentialMethod::from_str(&method) {
         let evaluator = match phi_method.to_ascii_lowercase().as_str() {
             "krylov" => {
@@ -434,7 +451,6 @@ fn integrate_wrapper_rs<'py>(
     let mut t_out: Vec<f64> = Vec::with_capacity(nsteps);
 
     // integrate the sys
-    let mut solver = solver;
     for i in 0..nsteps {
         if i % osteps == 0 || i == nsteps - 1 {
             let _y = solver.state();
@@ -446,6 +462,9 @@ fn integrate_wrapper_rs<'py>(
             .step(sys, dt)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         solver.accept_step(y_new);
+    }
+    if get_val_or_default(py, &kd_hash, "print_stats".into(), false) {
+        solver.print_solver_stats();
     }
     let _y = solver.state();
     let _t = solver.time();

@@ -28,7 +28,9 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 
-use crate::ode_sys::{OdeSys, StepError, StepResult};
+use crate::matexp_traits::LinOpPhikvEvaluator;
+use crate::ode_sys::{DynRefExtendedLinOp, OdeSys, StepError, StepResult};
+pub use crate::solver_stats::ExponentialSolverStats;
 
 /// Common interface for ODE integrators.
 ///
@@ -36,7 +38,7 @@ use crate::ode_sys::{OdeSys, StepError, StepResult};
 /// multistep methods). A step is first proposed with [`IntegrateSys::step`]
 /// and only recorded once it is passed to [`IntegrateSys::accept_step`], which
 /// allows a step size controller to reject a step and retry with a smaller `dt`.
-pub trait IntegrateSys<'a> {
+pub trait IntegrateSys {
     /// Type used to represent time (typically `f64`)
     type TimeType;
     /// Type used to represent the system state (typically `faer::Mat<f64>`)
@@ -59,9 +61,9 @@ pub trait IntegrateSys<'a> {
     /// # Errors
     ///
     /// Returns a [`StepError`] if the step fails.
-    fn step<'b>(
+    fn step(
         &mut self,
-        sys: &'b dyn OdeSys<'b>,
+        sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError>;
 
@@ -87,6 +89,38 @@ pub trait IntegrateSys<'a> {
     /// * `t0` - new initial time
     /// * `y0` - new initial state
     fn reset_ic(&mut self, t0: Self::TimeType, y0: Self::SysStateType);
+
+    /// Print the family-specific work and timing summary. Useful in a shared
+    /// integration loop after type erasure. Steppers without statistics do nothing.
+    fn print_solver_stats(&self) {}
+
+    /// Clear counters and timers without changing solution history or solver
+    /// caches. Steppers without statistics do nothing.
+    fn reset_solver_stats(&mut self) {}
+}
+
+/// Statistics available on concrete and builder-created EPI and EXPRB steppers.
+pub trait IntegrateExponentialSys: IntegrateSys {
+    /// Snapshot of work since construction or the last statistics reset.
+    fn solver_stats(&self) -> ExponentialSolverStats;
+}
+
+/// Evaluate the combined phi action used by EPI and the first EXPRB stage.
+pub(crate) fn combined_phi(
+    expm: &mut impl LinOpPhikvEvaluator,
+    extended: &DynRefExtendedLinOp<'_>,
+    tau: f64,
+    vb: &[MatRef<'_, f64>],
+    ks: &[usize],
+    stats: &mut ExponentialSolverStats,
+) -> Mat<f64> {
+    let start = std::time::Instant::now();
+    expm.apply_prepare(extended, tau, vb, ks, faer::Par::Seq);
+    stats.phi_preparations += 1;
+    let result = expm.apply_phi_k_v(extended, tau, vb, ks, faer::Par::Seq);
+    stats.phi_evaluations += 1;
+    stats.phi_time += start.elapsed();
+    result
 }
 
 /// Trait for exponential time integration implementors.
@@ -119,7 +153,7 @@ pub trait StepperExponential {
     /// The estimate of $\partial f / \partial t$ at $(t_0, y_0)$.
     fn frhs_fdt(
         &self,
-        sys: &dyn OdeSys<'_>,
+        sys: &dyn OdeSys,
         t0: f64,
         y0: MatRef<f64>,
         frhs_y0: MatRef<f64>,
@@ -153,9 +187,9 @@ pub trait StepperExponential {
     /// # Returns
     ///
     /// The remainder $R(t_r, y_r)$.
-    fn remf<'b>(
+    fn remf(
         &self,
-        sys: &'b dyn OdeSys<'b>,
+        sys: &dyn OdeSys,
         t0: f64,
         y0: MatRef<f64>,
         tr: f64,
@@ -189,18 +223,12 @@ pub trait StepperExponential {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ode_sys::get_fd_jac;
-    use faer::matrix_free::LinOp;
 
     struct TimeScaledSys;
 
-    impl<'a> OdeSys<'a> for TimeScaledSys {
+    impl OdeSys for TimeScaledSys {
         fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
             Scale(t) * x
-        }
-
-        fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-            Box::new(get_fd_jac(self, t, x))
         }
     }
 

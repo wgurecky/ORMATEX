@@ -16,18 +16,18 @@
 //! Builders for ORMATEX time integrators.
 //!
 //! This module provides validated, typed builders that construct boxed
-//! integrators ([`BuiltIntegrator`]) for solving $y^\prime  = f(t, y)$. There is one
+//! integrators for solving $y^\prime = f(t, y)$. There is one
 //! builder per method family:
 //!
 //! * [`ExplicitIntegratorBuilder`] with [`ExplicitMethod`]: explicit Runge-Kutta
 //!   methods of order 1 to 4.
 //! * [`ImplicitIntegratorBuilder`] with [`ImplicitMethod`]: BDF and DIRK/SDIRK
-//!   methods that solve stage equations with a Newton-Krylov iteration.
+//!   methods returning a [`BuiltImplicitIntegrator`] with runtime solver controls.
 //! * [`ExponentialIntegratorBuilder`] with [`ExponentialMethod`]: exponential
 //!   time integrators (EPI and exponential Rosenbrock) whose
 //!   $\varphi_k$-function vector products are computed by an
 //!   [`ExponentialEvaluator`] (Krylov, Leja, or Taylor; see [`KrylovOptions`],
-//!   [`LejaOptions`], [`TaylorOptions`]).
+//!   [`LejaOptions`], [`TaylorOptions`]). Returns a [`BuiltExponentialIntegrator`].
 //!
 //! Each builder validates its options in `build()` and reports problems as an
 //! [`IntegratorBuildError`] instead of panicking. Method names can be parsed from
@@ -51,7 +51,8 @@ use std::fmt;
 
 use faer::prelude::*;
 
-use crate::ode_traits::IntegrateSys;
+use crate::ode_implicit::IntegrateImplicitSys;
+use crate::ode_traits::{IntegrateExponentialSys, IntegrateSys};
 
 pub use exponential::{
     DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
@@ -62,11 +63,20 @@ pub use implicit::{ImplicitIntegratorBuilder, ImplicitMethod};
 
 /// A constructed, type-erased ORMATEX time integrator.
 ///
-/// Boxed [`IntegrateSys`] trait object with time type `f64` and dense
-/// state type `Mat<f64>`. Returned by the `build()` method of every
-/// integrator builder.
-pub type BuiltIntegrator =
-    Box<dyn IntegrateSys<'static, TimeType = f64, SysStateType = Mat<f64>>>;
+/// All families can be coerced to this type for a shared time loop. `'a` bounds
+/// borrowed configuration, not the ODE system passed to `step`. The common
+/// interface retains [`IntegrateSys::print_solver_stats`] and [`IntegrateSys::reset_solver_stats`].
+pub type BuiltIntegrator<'a> = Box<dyn IntegrateSys<TimeType = f64, SysStateType = Mat<f64>> + 'a>;
+
+/// A boxed DIRK or BDF stepper returned by [`ImplicitIntegratorBuilder::build`].
+/// Retains [`IntegrateImplicitSys::set_lin_solver`] and [`IntegrateImplicitSys::set_precond`]
+/// in addition to the common [`IntegrateSys`] methods.
+pub type BuiltImplicitIntegrator<'a> =
+    Box<dyn IntegrateImplicitSys<'a, TimeType = f64, SysStateType = Mat<f64>> + 'a>;
+
+/// A boxed EPI or EXPRB stepper with access to exponential solver statistics.
+pub type BuiltExponentialIntegrator =
+    Box<dyn IntegrateExponentialSys<TimeType = f64, SysStateType = Mat<f64>>>;
 
 /// Error returned when an integrator configuration is invalid.
 ///
@@ -158,7 +168,7 @@ mod tests {
         explicit.accept_step(step);
         assert_eq!(explicit.time(), 0.01);
 
-        let mut implicit =
+        let mut implicit: BuiltIntegrator<'_> =
             ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod::Bdf1)
                 .build()
                 .unwrap();

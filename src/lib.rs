@@ -54,6 +54,11 @@
 //! [`ode_sys::OdeSys`], and every integrator implements
 //! [`ode_traits::IntegrateSys`]. A time step is proposed with `step` and
 //! then committed with `accept_step`.
+//! Configure implicit linear solves with
+//! [`integrator_builder::ImplicitIntegratorBuilder::with_lin_solver`] and
+//! [`integrator_builder::ImplicitIntegratorBuilder::with_precond`]. Both components
+//! may borrow discretization data. Implicit and exponential steppers expose
+//! [`solver_stats`] snapshots with `solver.solver_stats().print()`.
 //!
 //! ## Example: dense matrix exponential
 //!
@@ -78,27 +83,22 @@
 //!
 //! Integrate the linear system $y^\prime  = A y$ with the second order EPI2
 //! method, using a Krylov evaluator for the $\varphi$-function products.
-//! A system supplies its right hand side $f(t, y)$ and a Jacobian
-//! operator (here a finite difference Jacobian from [`ode_sys::get_fd_jac`]).
+//! The system supplies $f(t, y)$ and uses the default finite-difference Jacobian.
+//! Override [`ode_sys::OdeSys::fjac`] to provide an analytic Jacobian operator.
 //!
 //! ```
-//! use faer::matrix_free::LinOp;
 //! use faer::prelude::*;
 //! use ormatex::integrator_builder::{
 //!     ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
 //! };
-//! use ormatex::ode_sys::{get_fd_jac, OdeSys};
+//! use ormatex::ode_sys::OdeSys;
 //!
 //! /// y0' = -y0,  y1' = y0 - 2 y1
 //! struct LinearSys;
 //!
-//! impl<'a> OdeSys<'a> for LinearSys {
+//! impl OdeSys for LinearSys {
 //!     fn frhs(&self, _t: f64, y: MatRef<f64>) -> Mat<f64> {
 //!         faer::mat![[-y[(0, 0)]], [y[(0, 0)] - 2.0 * y[(1, 0)]]]
-//!     }
-//!
-//!     fn fjac<'b>(&'a self, t: f64, y: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-//!         Box::new(get_fd_jac(self, t, y))
 //!     }
 //! }
 //!
@@ -118,6 +118,7 @@
 //!     let step = integrator.step(&sys, dt).unwrap();
 //!     integrator.accept_step(step);
 //! }
+//! integrator.solver_stats().print();
 //!
 //! // exact solution at t = 1: y0 = e^-1, y1 = e^-1 - e^-2
 //! let y = integrator.state();
@@ -168,6 +169,7 @@
 #![warn(missing_docs)]
 
 pub mod arnoldi;
+pub mod linear_solver;
 pub mod logger;
 pub mod mat_utils;
 pub mod matexp_cauchy;
@@ -183,6 +185,7 @@ pub mod ode_implicit;
 pub mod ode_rk;
 pub mod ode_sys;
 pub mod ode_traits;
+pub mod solver_stats;
 pub mod integrator_builder;
 pub mod ode_step_controller;
 pub mod tableau_implicit;

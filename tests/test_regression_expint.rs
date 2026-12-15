@@ -21,12 +21,12 @@ enum EvaluatorKind {
 
 struct ScalarNonautoSys;
 
-impl<'a> OdeSys<'a> for ScalarNonautoSys {
+impl OdeSys for ScalarNonautoSys {
     fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
         faer::mat![[-t * x[(0, 0)]]]
     }
 
-    fn fjac<'b>(&'a self, t: f64, _x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
+    fn fjac(&self, t: f64, _x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
         Box::new(faer::mat![[-t]])
     }
 }
@@ -55,9 +55,9 @@ fn leja_evaluator(adaptive: bool, a: f64, b: f64, c: f64) -> LejaPhiEval {
     )
 }
 
-fn run_steps<'a>(
-    solver: &mut dyn IntegrateSys<'a, TimeType = f64, SysStateType = Mat<f64>>,
-    sys: &'a dyn OdeSys<'a>,
+fn run_steps(
+    solver: &mut dyn IntegrateSys<TimeType = f64, SysStateType = Mat<f64>>,
+    sys: &dyn OdeSys,
     dt: f64,
     nsteps: usize,
 ) {

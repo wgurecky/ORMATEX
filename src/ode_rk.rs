@@ -162,9 +162,9 @@ impl RkIntegrator {
     /// # Errors
     ///
     /// Currently never returns an error.
-    pub fn step_rk<'b>(
+    pub fn step_rk(
         &self,
-        sys: &'b dyn OdeSys<'b>,
+        sys: &dyn OdeSys,
         dt: f64,
     ) -> Result<StepResult<f64, Mat<f64>>, StepError> {
         // current state
@@ -189,13 +189,13 @@ impl RkIntegrator {
     }
 }
 
-impl<'a> IntegrateSys<'a> for RkIntegrator {
+impl IntegrateSys for RkIntegrator {
     type TimeType = f64;
     type SysStateType = Mat<f64>;
 
-    fn step<'b>(
+    fn step(
         &mut self,
-        sys: &'b dyn OdeSys<'b>,
+        sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError> {
         self.step_rk(sys, dt)
@@ -227,20 +227,15 @@ impl<'a> IntegrateSys<'a> for RkIntegrator {
 #[cfg(test)]
 mod test_rk {
     use crate::test_common::*;
-    use faer::matrix_free::LinOp;
 
     // bring everything from above (parent) module into scope
     use super::*;
 
     struct NonAutonomousSys;
 
-    impl<'a> OdeSys<'a> for NonAutonomousSys {
+    impl OdeSys for NonAutonomousSys {
         fn frhs(&self, t: f64, x: MatRef<f64>) -> Mat<f64> {
             faer::Scale(t) * x
-        }
-
-        fn fjac<'b>(&'a self, t: f64, x: MatRef<'b, f64>) -> Box<dyn LinOp<f64> + 'a> {
-            Box::new(get_fd_jac(self, t, x))
         }
     }
 

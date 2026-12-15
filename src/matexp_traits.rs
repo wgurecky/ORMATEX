@@ -170,6 +170,12 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
 /// projected matrix; these implementations do not currently use the per-call
 /// `par` argument.
 pub trait LinOpPhikvEvaluator<T: ComplexField = f64> {
+    /// Cumulative operator products in preparation and phi actions, including
+    /// substeps. Evaluators that do not report their work contribute zero.
+    fn operator_products(&self) -> usize {
+        0
+    }
+
     /// Evaluates a linear combination of phi-function vector products.
     ///
     /// Computes

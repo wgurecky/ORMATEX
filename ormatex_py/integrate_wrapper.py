@@ -107,14 +107,15 @@ def integrate(ode_sys: OdeSys, y0: jax.Array, t0: float, dt: float, nsteps: int,
         nsteps: number of time steps to perform.
         method: name of the time integration method.
         phi_method: method used to evaluate phi-function-vector products
+
+    For implicit Rust methods (e.g. ``bdf2_rs``), ``lin_solver`` selects
+    ``"gmres"`` (default) or ``"bicgstab"``. The linear residual target is
+    ``max(tol_lin_abs, tol_lin_rel * ||rhs||_2)``; defaults are 0.0 and 1e-8.
+    ``tol_lin`` is a fallback for ``tol_lin_rel``. ``tol_nlin`` sets the
+    absolute Newton residual tolerance (default 1e-8).
     """
     tic = time.perf_counter()
     step_controller = kwargs.pop("step_controller", None)
-    # available ormatex rust integrators
-    is_rs = method in ["exprb2_rs", "exprb3_rs", "epi2_rs", "epi3_rs",
-                       "bdf2_rs", "bdf1_rs", "backeuler_rs", "cn_rs",
-                       "sdirk32_rs", "sdirk33_rs",
-                       "rk4_rs"]
     is_rb = method in ExpRBIntegrator._valid_methods.keys()
     is_leja = method in ExpLejaIntegrator._valid_methods.keys()
     is_split = method in ExpSplitIntegrator._valid_methods.keys()
@@ -137,7 +138,8 @@ def integrate(ode_sys: OdeSys, y0: jax.Array, t0: float, dt: float, nsteps: int,
                                                 step_controller=step_controller, **kwargs)
         #wait for computation of last step to finish
         y_res[-1].block_until_ready()
-    elif is_rs:
+    elif method.lower().endswith("_rs"):
+        # Let the Rust builders resolve method names and aliases.
         method_str = f"{method}<{phi_method}>"
         # try to integrate with rust ormatex integrators
         if not HAS_ORMATEX_RUST:
