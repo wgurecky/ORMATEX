@@ -296,10 +296,10 @@ pub fn phik_taylor_bidiag<T: ComplexField>(
     faer::Scale(from_f64::<T>(shift.exp())) * ts_expm
 }
 
-/// Dense Taylor series evaluator of the phi-function vector products $\varphi_k(A t) v$.
+/// Dense Taylor series evaluator of the phi-function vector products $\varphi_k(A \Delta t) v$.
 ///
 /// Implements [`crate::matexp_traits::DensePhikvEvaluator`] by forming the
-/// dense matrix $\varphi_k(A t)$ with [`phik_taylor_ext`] and multiplying it with
+/// dense matrix $\varphi_k(A \Delta t)$ with [`phik_taylor_ext`] and multiplying it with
 /// the given vector(s). The stored polynomial order is not currently used, since
 /// [`phik_taylor_ext`] uses a fixed order of 16.
 #[derive(Debug)]

@@ -187,6 +187,12 @@ pub mod integrator_builder;
 pub mod ode_step_controller;
 pub mod tableau_implicit;
 
+// Matrix-free matrix exponential module
+pub mod matexp_operator;
+
+// Dense matrix exponential module
+pub mod matexp_dense;
+
 // for testing only
 pub mod ode_utils;
 pub mod test_common;

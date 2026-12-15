@@ -2,7 +2,7 @@ use faer::prelude::*;
 use faer::Par;
 use ormatex::matexp_cauchy::gen_cram_expm;
 use ormatex::matexp_krylov::KrylovExpm;
-use ormatex::matexp_leja::{LejaEllipseAdapterArnoldiIOM, LejaPhiEval, LejaPoints};
+use ormatex::matexp_leja::{LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints};
 use ormatex::matexp_pade::PadeExpm;
 use ormatex::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use ormatex::ode_sys::DynRefExtendedLinOp;
@@ -55,7 +55,7 @@ fn trait_objects_accept_arrays_and_subslices() {
         Box::new(leja(true, 0)),
     ];
     for eval in &mut evaluators {
-        eval.apply_prepare(&ext, scale, vb, ks, Par::Seq);
+        eval.apply_prepare(&ext, 1.0, vb, ks, Par::Seq);
         let actual = eval.apply_phi_k_v(&ext, 1.0, vb, ks, Par::Seq);
         assert!((actual - expected.as_ref()).norm_max() < 1e-8);
     }
@@ -99,7 +99,7 @@ fn arbitrary_orders_match_dense_reference() {
                 assert!((actual - reference.as_ref()).norm_max() < 1e-9, "Krylov ks={ks:?}, tau={tau}, substeps={substeps}");
                 for reuse in [false, true] {
                     let mut eval = leja(reuse, substeps);
-                    eval.apply_prepare(&ext, scale, &vb, &ks, Par::Seq);
+                    eval.apply_prepare(&ext, tau, &vb, &ks, Par::Seq);
                     let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
                     assert!((actual - reference.as_ref()).norm_max() < 1e-8, "Leja ks={ks:?}, tau={tau}, substeps={substeps}, reuse={reuse}");
                 }
@@ -123,6 +123,130 @@ fn cauchy_handles_reordered_and_repeated_zero_orders() {
     let cached = cram.apply_phi_k_v(a.as_ref(), 0.4, &vb, &ks, Par::Seq);
     assert!((uncached - expected.as_ref()).norm_max() < 1e-10);
     assert!((cached - expected).norm_max() < 1e-10);
+}
+
+#[test]
+fn leja_refreshes_scale_and_substep_prefix() {
+    let a = matrix();
+    let v0 = Mat::from_fn(12, 1, |i, _| (i as f64 / 3.0).sin());
+    let v3 = Mat::from_fn(12, 1, |i, _| (i as f64 / 4.0).cos());
+    let vb = [v0.as_ref(), v3.as_ref()];
+    let ks = [0, 3];
+    let dt = 0.7;
+    let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
+    let pade = PadeExpm::new(12);
+    for reuse in [false, true] {
+        let mut eval = leja(reuse, 0);
+        eval.apply_prepare(&ext, 0.8, &vb, &ks, Par::Seq);
+        for (tau, substeps) in [(0.8_f64, 0), (0.8, 3), (0.8, 0), (0.35, 2), (0.0, 2), (0.6, 2), (-0.4, 2)] {
+            eval.set_max_substeps(substeps);
+            let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+            let expected = if tau == 0.0 {
+                v0.clone()
+            } else {
+                pade.apply_phi_k(a.as_ref(), tau * dt, v0.as_ref(), 0, Par::Seq)
+                    + tau.powi(3) * pade.apply_phi_k(a.as_ref(), tau * dt, v3.as_ref(), 3, Par::Seq)
+            };
+            assert!((actual - expected).norm_max() < 1e-8, "tau={tau}, substeps={substeps}, reuse={reuse}");
+        }
+    }
+}
+
+#[test]
+fn leja_dd_phi_reuses_fractional_substep_prefix() {
+    let a = matrix();
+    let v = Mat::from_fn(12, 1, |i, _| (i as f64 / 3.0).sin());
+    let vb = [v.as_ref()];
+    let ks = [3];
+    let dt = 0.8;
+    let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
+    let adapter = LejaEllipseAdapterArnoldiIOM::new(-2.0, 0.0, 1.0, 1e-8, 8, 8, 1.1);
+    let mut eval = LejaPhiEval::new(
+        LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "clapm", "dd_phi",
+        true, Box::new(adapter),
+    );
+    eval.set_max_substeps(3);
+    for tau in [0.6_f64, -0.6] {
+        eval.apply_prepare(&ext, tau, &vb, &ks, Par::Seq);
+        let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+        let expected = tau.powi(3) * PadeExpm::new(12).apply_phi_k(a.as_ref(), tau * dt, v.as_ref(), 3, Par::Seq);
+        assert!((actual - expected).norm_max() < 1e-8, "tau={tau}");
+    }
+}
+
+#[test]
+fn leja_prepares_spectrum_for_dt_independent_of_tau() {
+    let a = matrix();
+    let v = Mat::<f64>::ones(12, 1);
+    let vb = [v.as_ref()];
+    let ks = [0];
+    let ext = DynRefExtendedLinOp::new(0.7, &a, &vb, &ks);
+    for reuse in [false, true] {
+        let mut eval = leja(reuse, 0);
+        eval.apply_prepare(&ext, 0.4, &vb, &ks, Par::Seq);
+        let bounds0 = eval.leja_ellipse_adapter.get_bounds();
+        let h0 = eval.leja_ellipse_adapter.get_krylov_subspace().1.unwrap();
+        eval.apply_prepare(&ext, 0.8, &vb, &ks, Par::Seq);
+        let bounds1 = eval.leja_ellipse_adapter.get_bounds();
+        let h1 = eval.leja_ellipse_adapter.get_krylov_subspace().1.unwrap();
+        assert!((bounds1.0 - bounds0.0).abs() < 1e-12);
+        assert!((bounds1.1 - bounds0.1).abs() < 1e-12);
+        assert!((bounds1.2 - bounds0.2).abs() < 1e-12);
+        assert!((h1 - h0).norm_max() < 1e-12, "reuse={reuse}");
+    }
+}
+
+#[test]
+fn leja_refreshes_spectrum_when_only_dt_changes() {
+    let a = matrix();
+    let v = Mat::<f64>::ones(12, 1);
+    let vb = [v.as_ref()];
+    let ks = [0];
+    let mut eval = leja(false, 0);
+    let ext0 = DynRefExtendedLinOp::new(0.2, &a, &vb, &ks);
+    eval.apply_prepare(&ext0, 0.7, &vb, &ks, Par::Seq);
+    let (shift0, scale0) = eval.leja_ellipse_adapter.get_shift_scale();
+    let ext1 = DynRefExtendedLinOp::new(0.6, &a, &vb, &ks);
+    eval.apply_prepare(&ext1, 0.7, &vb, &ks, Par::Seq);
+    let (shift1, scale1) = eval.leja_ellipse_adapter.get_shift_scale();
+    assert!((shift1 - 3.0 * shift0).abs() < 1e-10);
+    assert!((scale1 - 3.0 * scale0).abs() < 1e-10);
+}
+
+#[test]
+fn leja_handles_short_polynomials_and_manual_zero_prefixes() {
+    let a = matrix();
+    let v = Mat::<f64>::ones(12, 1);
+    let vb = [v.as_ref()];
+    let ks = [2];
+    let tau: f64 = 0.6;
+    let dt = 0.0001;
+    let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
+    let expected = tau.powi(2) * PadeExpm::new(12).apply_phi_k(a.as_ref(), tau * dt, v.as_ref(), 2, Par::Seq);
+
+    let mut short = leja(true, 0);
+    short.set_m(5);
+    short.apply_prepare(&ext, tau, &vb, &ks, Par::Seq);
+    let actual = short.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+    assert!((actual - expected.as_ref()).norm_max() < 1e-8);
+
+    for points in ["leja_real", "leja_circle"] {
+        let mut eval = LejaPhiEval::new(
+            LejaPoints::new_from_lib(points).slice(0, 100), 80, 1e-13, "clapm", "dd_taylor",
+            false, Box::new(LejaEllipseAdapterStatic::new(-2.0, 0.0, 1.0)),
+        );
+        eval.update_leja(-2.0, 0.0, 1.0, 3);
+        let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+        assert!((actual - expected.as_ref()).norm_max() < 1e-8, "points={points}");
+    }
+
+    let mut degenerate = LejaPhiEval::new(
+        LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "clapm", "dd_taylor",
+        false, Box::new(LejaEllipseAdapterStatic::new(-1.0, -1.0, 0.0)),
+    );
+    degenerate.set_max_substeps(3);
+    let actual = degenerate.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+    assert!((actual - expected).norm_max() < 1e-8);
 }
 
 #[test]
@@ -170,7 +294,7 @@ fn enabling_leja_reuse_after_preparation_does_not_use_stale_data() {
     let ks = vec![2];
     let ext = DynRefExtendedLinOp::new(0.4, &a, &vb, &ks);
     let mut eval = leja(false, 0);
-    eval.apply_prepare(&ext, 0.4, &vb, &ks, Par::Seq);
+    eval.apply_prepare(&ext, 1.0, &vb, &ks, Par::Seq);
     eval.set_krylov_reuse(true);
     let actual = eval.apply_phi_k_v(&ext, 1.0, &vb, &ks, Par::Seq);
     let expected = PadeExpm::new(12).apply_phi_k(a.as_ref(), 0.4, v.as_ref(), 2, Par::Seq);
@@ -188,7 +312,7 @@ fn repeated_orders_can_cancel() {
     let mut krylov = KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
     assert!(krylov.apply_phi_k_v(&ext, 1.0, &vb, &ks, Par::Seq).norm_max() < 1e-12);
     let mut eval = leja(true, 0);
-    eval.apply_prepare(&ext, 0.4, &vb, &ks, Par::Seq);
+    eval.apply_prepare(&ext, 1.0, &vb, &ks, Par::Seq);
     assert!(eval.apply_phi_k_v(&ext, 1.0, &vb, &ks, Par::Seq).norm_max() < 1e-12);
 }
 
@@ -201,7 +325,7 @@ fn leja_zero_taylor_seed_can_have_nonzero_result() {
     let ks = vec![1, 2];
     let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &ks);
     let mut eval = leja(true, 3);
-    eval.apply_prepare(&ext, 0.5, &vb, &ks, Par::Seq);
+    eval.apply_prepare(&ext, 1.0, &vb, &ks, Par::Seq);
     let actual = eval.apply_phi_k_v(&ext, 1.0, &vb, &ks, Par::Seq);
     assert!((actual - v).norm_max() < 1e-10);
 }

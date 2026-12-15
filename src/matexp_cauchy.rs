@@ -24,7 +24,7 @@
 //! $\theta_j$ and weights $\alpha_j$. Only the poles in the upper half plane
 //! are stored, and the conjugate pairs are accounted for by taking twice the
 //! real part. [`CauchyExpm`] holds the poles and weights and evaluates
-//! $\exp(A t)$ and $\varphi_k(A t)$ (as dense matrices or as products with
+//! $\exp(A \Delta t)$ and $\varphi_k(A \Delta t)$ (as dense matrices or as products with
 //! vectors) using one complex linear solve per pole. The poles are processed
 //! in parallel with rayon (see below). [`gen_cram_expm`] builds the Chebyshev rational
 //! approximation (CRAM) of order 16 and [`gen_parabolic_expm`] builds a

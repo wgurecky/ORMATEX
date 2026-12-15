@@ -15,7 +15,7 @@
  */
 //! Pade matrix exponential and phi-function evaluation for dense faer matrices.
 //!
-//! This module provides a dense matrix exponential $\exp(A t)$ based on the
+//! This module provides a dense matrix exponential $\exp(A \Delta t)$ based on the
 //! scaling and squaring method with diagonal Pade approximants of degree 3, 5,
 //! 7, 9 and 13 ([`matexp`], [`matexp_pade`]). The phi-functions
 //! $\varphi_k(Z)$ are available through a direct recurrence ([`phi`]), through
@@ -44,10 +44,10 @@ use libm::frexp;
 use num_traits::ToPrimitive;
 use statrs::function::factorial;
 
-/// Dense Pade evaluator of the phi-function vector products $\varphi_k(A t) v$.
+/// Dense Pade evaluator of the phi-function vector products $\varphi_k(A \Delta t) v$.
 ///
 /// Implements [`crate::matexp_traits::DensePhikvEvaluator`] by forming the
-/// dense matrix $\varphi_k(A t)$ with [`phi_ext`] and multiplying it with the
+/// dense matrix $\varphi_k(A \Delta t)$ with [`phi_ext`] and multiplying it with the
 /// given vector(s). The `max_squarings` setting is stored but is not currently
 /// used by the evaluation routines.
 #[derive(Debug)]

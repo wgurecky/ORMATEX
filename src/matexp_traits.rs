@@ -217,13 +217,14 @@ pub trait LinOpPhikvEvaluator<T: ComplexField = f64> {
     -> Mat<T>;
 
     /// Prepare for a subsequent `apply_*` call. Call this again whenever the
-    /// operator or vectors change; cached data is not checked for changes.
+    /// operator, vectors, orders, or scale change; cached data is not generally
+    /// checked for changes.
     ///
     /// # Arguments
     ///
     /// * `_ext_a_dt` - extended linear operator $\tilde A$
-    /// * `_tau` - scale applied to the inner operator for spectrum preparation
-    /// * `_vb` - slice of vectors used to construct `_a_dt`
+    /// * `_tau` - scale applied to the extended operator for the subsequent evaluation
+    /// * `_vb` - slice of vectors used to construct `_ext_a_dt`
     /// * `_ks` - slice of phi-function orders, one per entry of `_vb`
     /// * `_par` - parallelism for internal dense linear algebra
     fn apply_prepare(

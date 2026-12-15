@@ -62,6 +62,8 @@ use crate::matexp_taylor::phik_taylor_bidiag;
 use crate::arnoldi::arnoldi_lop_restarted;
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::DynRefExtendedLinOp;
+use crate::matexp_operator::taylor::taylor_prefix;
+use crate::matexp_operator::krylov::krylov_poly_expmv;
 
 /// Pre-generated real Leja points from file, on the interval $[-2, 2]$.
 const LEJA_REAL_CSV: &str = std::include_str!("leja_points_real");
@@ -980,7 +982,7 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
         }
     }
     // Correct for the normalization: the true differences are hs * (z[i]-z[j])
-    max_abs *= hs;
+    max_abs *= hs.abs();
 
     // s = max(ceil(max|F_lower_full| / 3.5), 1)
     let s = (max_abs / 3.5).ceil().max(1.0) as usize;
@@ -1089,8 +1091,6 @@ pub struct LejaPhiEval {
     leja_base: LejaPoints,
     /// maximum leja polynomial degree
     m: usize,
-    /// number of prepended zeros to use in the leja sequence
-    p: usize,
     /// convergence criteria of the Leja polynomial
     tol: f64,
     abort_tol: f64,
@@ -1105,12 +1105,12 @@ pub struct LejaPhiEval {
     dd_method: String,
     /// Extracts spectrum information from a LinOp
     pub leja_ellipse_adapter: Box<dyn GetSpectrumBounds>,
-    /// Cached Taylor-prefix iterates from apply_prepare (krylov_reuse path only).
-    /// tay_prefix[j] = \tilde A^{j+1} * \tilde_v  (unscaled, j = 0..p-1)
-    /// None when krylov_reuse=false or when p=0.
-    tay_prefix: Option<Vec<Mat<f64>>>,
+    /// Effective substep scale, accumulated Taylor prefix, and final iterate.
+    tay_prefix: Option<(f64, Mat<f64>, Mat<f64>)>,
     /// Whether preparation computed reusable Krylov data.
     prepared_reuse: bool,
+    /// Scale used to prepare the spectrum and Krylov data.
+    prepared_tau: Option<f64>,
 }
 
 /// Leja point phi function evaluator
@@ -1142,7 +1142,6 @@ impl LejaPhiEval {
     ) -> Self {
         Self {
             m: m,
-            p: 0,
             leja_x: leja_x.clone(),
             leja_base: leja_x,
             tol: tol,
@@ -1154,6 +1153,7 @@ impl LejaPhiEval {
             leja_ellipse_adapter: leja_ellipse_adapter,
             tay_prefix: None,
             prepared_reuse: false,
+            prepared_tau: None,
         }
     }
 
@@ -1251,19 +1251,18 @@ impl LejaPhiEval {
     /// * `tau` - the substep size in [0, 1]
     /// * `u` - the rhs vector
     /// * `shift` - location on the real axis about which the
-    ///    taylor expansion is conducted.
-    /// * `scale` - unused
+    ///    taylor expansion is conducted. Currently unused, assumes 0.
+    /// * `m` - maximum number of taylor iterations
     fn taylor_expmv(
         &self,
         mut pm: faer::MatMut<f64>,
         ext_a_lo: &dyn LinOp<f64>,
         tau: f64,
         u: MatRef<f64>,
-        shift: f64,
-        scale: f64,
+        _shift: f64,
         m: usize,
     ) -> (bool, usize, Mat<f64>) {
-        log::info!("=== TS, shift: {:0.6e}, scale: {:0.6e}", shift, scale);
+        log::info!("=== TS, shift: {:0.6e}", _shift);
         let clock = std::time::Instant::now();
         let mut iter: usize = 0;
         let norm_u: f64 = u.norm_l2();
@@ -1307,108 +1306,6 @@ impl LejaPhiEval {
         (converged, iter, vm)
     }
 
-    /// Compute the augmenting term in the hybrid krylov-newton polynomial
-    /// with krylov subspace, if available.
-    ///
-    /// If the krylov subspace has not been computed, or is unavailable,
-    /// this routine returns Err(()).
-    ///
-    /// Ref:
-    /// Caliari, M., Cassini, F. and Zivcovich, F. "BAMPHI: Matrix-free and
-    /// transpose-free action of linear combinations of phi-functions from
-    /// exponential integrators", J. Comput. Appl. Math. 423 (2023) 114973.
-    ///
-    /// # Arguments
-    ///
-    /// * `dm` - the initial iteration vector.  None if no initial vector
-    /// * `tau` - the substep size in (0, 1]
-    /// * `tau_rho_re` - the scaled ritz values real component
-    /// * `tau_rho_im` - the scaled ritz values imag component
-    /// * `coeffs` - the divided differences.  Newton polynomial coeffs
-    ///
-    fn krylov_poly_expmv(
-        &self,
-        dm: Option<Mat<f64>>,
-        tau: f64,
-        tau_rho_re: ColRef<f64>,
-        tau_rho_im: ColRef<f64>,
-        coeffs: ColRef<c64>,
-        _shift: f64,
-        scale: f64,
-        norm_u: f64,
-    ) -> Result<(usize, Mat<f64>, Mat<f64>), ()> {
-        match (
-            self.krylov_reuse,
-            self.leja_ellipse_adapter.get_krylov_subspace(),
-        ) {
-            (true, (Some(q), Some(h))) => {
-                // number of ritz values available
-                let n_r = h.nrows() - 1;
-                println!("Interpolating at the ritz values. n_ritz: {n_r}");
-
-                // convert to complex for interpolation at the ritz values
-                // Note: The hessenberg matrix h built from dt*A within
-                // the extend linop \tilde A = [[dt*A, B], [0, K]]
-                let cmplx_h: Mat<c64> =
-                    faer::Mat::from_fn(h.nrows(), h.ncols(), |i, j| tau * c64::new(h[(i, j)], 0.0));
-
-                let gamma = c64::new(scale, 0.0);
-                let mut dr = match dm {
-                    Some(dm) => {
-                        // convert initial iteration vector to complex
-                        let d0 = faer::Mat::from_fn(dm.nrows(), dm.ncols(), |i, j| {
-                            c64::new(dm[(i, j)], 0.0)
-                        });
-                        d0
-                    }
-                    _ => {
-                        let mut e1: Mat<c64> = Mat::zeros(h.nrows(), 1);
-                        e1[(0, 0)] = c64::new(1.0, 0.0);
-                        e1
-                    }
-                };
-
-                // compute the first n_r polynomial terms
-                let mut pm = faer::Scale(coeffs[self.p]) * dr.as_ref();
-                for r in self.p + 1..=self.p + n_r {
-                    log::info!(
-                        "kryl, {r}, {:0.8e} + {:0.8e}i, {:0.6e}, {:0.6e}",
-                        tau_rho_re[r - 1],
-                        tau_rho_im[r - 1],
-                        coeffs[r],
-                        0.
-                    );
-                    let z = c64::new(tau_rho_re[r - 1], tau_rho_im[r - 1]);
-                    dr = (cmplx_h.as_ref() * dr.as_ref() - faer::Scale(z) * dr.as_ref())
-                        / faer::Scale(gamma);
-                    pm += faer::Scale(coeffs[r]) * dr.as_ref();
-                }
-
-                // convert to reals and project back to full space.
-                // Scale by norm_u so that pr_re = norm_u * Q * Re(pm) approximates exp(tau*A)*u.
-                let pm_re = faer::Mat::from_fn(pm.nrows(), pm.ncols(), |i, j| pm[(i, j)].re);
-                let dr_re = faer::Mat::from_fn(dr.nrows(), dr.ncols(), |i, j| dr[(i, j)].re);
-
-                // q is (n, bdwn+1); pm_re/dr_re are (bdwn+1, 1) - shapes are compatible.
-                // The projected result lives in pure-A space (n rows).  Pad with self.p zeros
-                // so the returned vectors match the extended linop dimension (n + p) expected
-                // by pm and vm in complex_conj_leja_expmv.  Zero-padding is exact because
-                // K^p = 0 means the nilpotent block contributes nothing.
-                let n_q = q.nrows();
-                let pr_proj = norm_u * q.as_ref() * pm_re.as_ref();
-                let dr_proj = norm_u * q.as_ref() * dr_re.as_ref();
-
-                let mut pr_full = faer::Mat::zeros(n_q + self.p, 1);
-                pr_full.get_mut(0..n_q, ..).copy_from(pr_proj.as_ref());
-                let mut dr_full = faer::Mat::zeros(n_q + self.p, 1);
-                dr_full.get_mut(0..n_q, ..).copy_from(dr_proj.as_ref());
-
-                Ok((n_r, pr_full, dr_full))
-            }
-            _ => Err(()),
-        }
-    }
-
     /// Complex conjugate leja point method (CLaPM).
     ///
     /// Computes the matrix exponential-vector product: exp(tau*A)*u
@@ -1423,6 +1320,8 @@ impl LejaPhiEval {
     /// * `shift` - the leja point sequence shift
     /// * `scale` - the leja point sequence scale
     /// * `coeffs` - the leja polynomial coefficients
+    /// * `prefix` - optional prefix order, accumulated prefix, and iteration vector
+    /// * `use_krylov` - whether the prepared Krylov basis matches this prefix
     fn complex_conj_leja_expmv<T: LinOp<f64>>(
         &self,
         mut pm: faer::MatMut<f64>,
@@ -1432,28 +1331,27 @@ impl LejaPhiEval {
         shift: f64,
         scale: f64,
         coeffs: ColRef<c64>,
+        prefix: Option<(usize, Mat<f64>, Mat<f64>)>,
         use_krylov: bool,
     ) -> (bool, usize) {
         let clock = std::time::Instant::now();
         log::info!("=== CLaPM, shift: {:0.6e}, scale: {:0.6e}", shift, scale);
+        // assert!(scale >= 0.0);
         let mut iter: usize = 0;
 
-        // short-circuit to taylor if scale and shift small
-        if (shift.abs() < f64::EPSILON && scale.abs() < f64::EPSILON)
-            || self.method.as_str() == "taylor"
-        {
-            let (conv, iter, _) = self.taylor_expmv(pm, ext_a_lo, tau, u, shift, scale, self.m);
+        // A degenerate ellipse cannot be used to scale Newton iterates.
+        if scale.abs() < f64::EPSILON || self.method.as_str() == "taylor" {
+            let (conv, iter, _) = self.taylor_expmv(pm, ext_a_lo, tau, u, shift, self.m);
             return (conv, iter);
         }
         // short-circuit to the real leja point method if all leja points are on the real line
         if self.leja_x.n_leja_real() >= self.m {
-            return self.real_leja_expmv(pm, ext_a_lo, tau, u, shift, scale, coeffs, use_krylov);
+            return self.real_leja_expmv(pm, ext_a_lo, tau, u, shift, scale, coeffs, false);
         }
 
         // shift and scale leja points to align to the spectrum parameters
         let (leja_x_sc_re, leja_x_sc_im) = self.leja_x.leja_sc(shift, scale);
 
-        let mut vm = u.to_owned();
         let mut av = u.to_owned();
         let mut qm = u.to_owned();
         let mut nv = u.to_owned();
@@ -1461,88 +1359,49 @@ impl LejaPhiEval {
         let par = faer::get_global_parallelism();
         let mut mem_buf = MemBuffer::new(ext_a_lo.apply_scratch(u.ncols(), par));
 
-        // Taylor prefix + iteration vector init
-        //
-        // Three cases:
-        //  (p=0)                          - no prefix; pm = coeffs[0]*u, vm = u.
-        //  (p>0, tay_prefix, use_krylov)  - use cached w_j from apply_prepare; zero extra matvecs.
-        //                                   The stored vectors are w_j = ext_a_lo^j * tilde_v (j=1..p).
-        //                                   pm = \sum_{j=0}^{p-1} (\tau^j/j!) * w_j  (w_0 = u)
-        //                                   vm = (\tau/scale)^p * w_p
-        //  (p>0, no stored)               - compute Taylor prefix via taylor_expmv
-        if self.p == 0 {
-            pm.copy_from(coeffs[0].re * u);
-        } else {
-            match self.tay_prefix.as_ref().filter(|_| use_krylov) {
-                Some(tay_vecs) => {
-                    // Stored path: assemble from cached iterates, no matvecs needed.
-                    let p = self.p;
-                    let mut tau_pow = 1.0_f64;
-                    let mut fact = 1.0_f64;
-                    pm.copy_from(u); // j=0 term: (\tau^0/0!) * w_0 = u
-                    for j in 1..p {
-                        tau_pow *= tau;
-                        fact *= j as f64;
-                        pm += faer::Scale(tau_pow / fact) * tay_vecs[j - 1].as_ref();
-                    }
-                    // vm = (tau/scale)^p * w_p  (lower block is 0 by nilpotency of K)
-                    let scale_p = (tau / scale).powi(p as i32);
-                    vm = faer::Scale(scale_p) * tay_vecs[p - 1].as_ref();
-                }
-                None => {
-                    // p>0, but no pre-computed taylor iterates. run taylor_expmv
-                    let (_, _, tay_vm) =
-                        self.taylor_expmv(pm.rb_mut(), ext_a_lo, tau, u, shift, scale, self.p);
-                    vm = tay_vm;
-                    // one more application gives vm = (\tau/scale)^p * ext_a_lo^p * u
-                    ext_a_lo.apply(av.as_mut(), vm.as_ref(), par, MemStack::new(&mut mem_buf));
-                    let scale_p = tau / scale.powi(self.p as i32);
-                    vm = faer::Scale(scale_p) * av.as_ref();
-                }
+        // Initialize from the Taylor prefix or the first Newton term.
+        let has_prefix = prefix.is_some();
+        let (mut rp, mut vm) = match prefix {
+            Some((p, pm_pre, vm)) => {
+                pm.copy_from(pm_pre.as_ref());
+                (p, vm)
             }
-        }
-
-        // number of leading zeros + n ritz values
-        let mut rp: usize = self.p;
+            None => {
+                pm.copy_from(coeffs[0].re * u);
+                (0, u.to_owned())
+            }
+        };
         let norm_u: f64 = vm.norm_l2();
         let mut err_est = 2. * norm_u;
         let mut converged: bool = err_est == 0.;
 
-        // Augment leja sequence with krylov subspace polynomial if available
-        let krylov_res = if use_krylov {
-            self.krylov_poly_expmv(
-                None,
-                tau,
-                leja_x_sc_re.as_ref(),
-                leja_x_sc_im.as_ref(),
-                coeffs,
-                shift,
-                scale,
-                norm_u,
-            )
+        // The prepared basis is valid only for the matching prefix.
+        let krylov = if has_prefix && use_krylov {
+            self.leja_ellipse_adapter.get_krylov_subspace()
         } else {
-            Err(())
+            (None, None)
         };
-        match krylov_res {
-            Ok((nr, pr, dr)) => {
-                if self.p > 0 {
-                    pm += pr;
-                } else {
-                    pm.copy_from(pr);
-                }
-                // iteration vector
+        match krylov {
+            (Some(q), Some(h)) => {
+                // The Arnoldi seed and scaled Newton iterate can have opposite signs.
+                let seed_scale = if scale < 0.0 && rp % 2 == 1 { -norm_u } else { norm_u };
+                let (nr, pr, dr) = krylov_poly_expmv(
+                    q.as_ref(), h.as_ref(), tau,
+                    leja_x_sc_re.as_ref(), leja_x_sc_im.as_ref(),
+                    coeffs, scale, seed_scale, rp, u.nrows());
+                // update current polynomial result
+                pm += pr;
+                // update iteration vector
                 vm.copy_from(dr);
                 // number of ritz values used
                 rp += nr;
             }
-            _ => {
-                if self.p > 0 {
-                    pm += faer::Scale(coeffs[self.p].re) * vm.as_ref();
-                }
-            }
+            _ if has_prefix => pm += faer::Scale(coeffs[rp].re) * vm.as_ref(),
+            _ => {}
         }
+
         // extract next leja points in the sequence
-        let n_leja_real = self.leja_x.slice(rp, rp + rp + 10).n_leja_real();
+        let n_leja_real = self.leja_x.slice(rp, self.m).n_leja_real().min(self.m - 1 - rp);
 
         // precompute scaling factors
         let inv_scale = 1.0 / scale;
@@ -1639,7 +1498,7 @@ impl LejaPhiEval {
 
     /// compute leja poly coeffs by divided difference
     fn leja_poly_coeffs(&self, lp: &LejaPoints, shift: f64, scale: f64, h: f64) -> Col<c64> {
-        if self.method == "taylor" {
+        if self.method == "taylor" || scale.abs() < f64::EPSILON {
             return faer::Col::zeros(1);
         }
         let clock = std::time::Instant::now();
@@ -1670,10 +1529,12 @@ impl LejaPhiEval {
     /// $\exp(\tau \tilde{A}) \tilde{v}$, where $\tilde{A}$ is the extended
     /// linear operator and $\tilde{v}$ the extended vector built from `vb`
     /// (see [`DynRefExtendedLinOp`]). For operator scale $\tau$ and orders $k_j$,
-    /// the result is $\sum_j h^{k_j} \varphi_{k_j}(\tau \Delta t A) v_j$.
+    /// the result is $\sum_j \tau^{k_j} \varphi_{k_j}(\tau \Delta t A) v_j$.
     /// When `max_substeps > 0`, the
     /// exponential is evaluated in `max_substeps` equal substeps, each with
     /// the spectrum shift and scale reduced by the substep size.
+    /// Call `apply_prepare` again when `tau` changes to update the spectrum;
+    /// `apply_phi_k_v` performs this update automatically.
     ///
     /// TODO: support multiple taus, to compute multiple output vectors:
     /// $[\varphi_k(\tau_0 \Delta t A), ... \varphi_k(\tau_s \Delta t A)]$
@@ -1684,7 +1545,7 @@ impl LejaPhiEval {
     /// # Arguments
     ///
     /// * `ext_a_dt` - the extended linear operator $\tilde{A}$
-    /// * `tau` - the stepsize, typically tau=1.0 if linop `ext_a_dt` has dt pre-multiplied into it.
+    /// * `tau` - scale applied to the extended operator, normally 1.0 for a full step
     /// * `vb` - slice of vectors used to build `ext_a_dt`, in the same order
     ///
     /// # Returns
@@ -1699,6 +1560,9 @@ impl LejaPhiEval {
     ) -> Mat<f64> {
         // setup the extended rhs vector
         let (mut w_t, n) = ext_a_dt.get_v(vb);
+        if tau == 0.0 {
+            return w_t.get(0..n, 0..1).to_owned();
+        }
 
         // allocate storage for result
         let mut w: Mat<f64> = faer::Mat::zeros(w_t.nrows(), w_t.ncols());
@@ -1706,12 +1570,31 @@ impl LejaPhiEval {
         // the leja points
         let lp = self.leja_x.slice(0, self.m);
 
-        // shift and scale parameters
+        // The adapter bounds and Ritz values describe dt*A, before tau is applied.
         let (shift, scale) = self.leja_ellipse_adapter.get_shift_scale();
+        let spectrum_tau = if self.prepared_tau.is_some() { tau } else { 1.0 };
+        let (shift, scale) = (spectrum_tau * shift, spectrum_tau * scale);
+        let p = ext_a_dt.nrows() - n;
+        let fn_init_prefix = |sub_tau: f64, sub_scale: f64| {
+            if !self.krylov_reuse || !self.prepared_reuse || self.prepared_tau != Some(tau)
+                || sub_scale.abs() < f64::EPSILON || self.method == "taylor"
+                || self.leja_x.n_leja_real() >= self.m
+                || p.saturating_add(self.leja_ellipse_adapter.n_ritz()) >= self.m
+            {
+                return None;
+            }
+            let (prefix, w_p) = match &self.tay_prefix {
+                Some((cached_tau, prefix, w_p)) if *cached_tau == sub_tau =>
+                    (prefix.clone(), w_p.clone()),
+                _ => taylor_prefix(ext_a_dt, sub_tau, w_t.as_ref(), p),
+            };
+            Some((p, prefix, faer::Scale(1.0 / sub_scale.powi(p as i32)) * w_p.as_ref()))
+        };
 
         if self.max_substeps == 0 {
             // compute newton polynomial coefficients of exp(z_sc) with z_sc = shift + scale*z
             let coeffs = self.leja_poly_coeffs(&lp, shift, scale, 1.0);
+            let prefix = fn_init_prefix(tau, scale);
 
             // no substep
             let (_conv, _iters) = self.complex_conj_leja_expmv(
@@ -1722,7 +1605,8 @@ impl LejaPhiEval {
                 shift,
                 scale,
                 coeffs.as_ref(),
-                self.krylov_reuse,
+                prefix,
+                self.krylov_reuse && self.prepared_reuse,
             );
             println!(
                 "converged: {}, leja iters: {}, shift: {}, scale: {}",
@@ -1732,15 +1616,15 @@ impl LejaPhiEval {
             // Substep the solution y_n+1 = exp(tau_sub * dt * A)*y_n
             // where tau_sub is the substep size
             let sub_frac = 1.0 / self.max_substeps as f64;
-            let tau_sub = tau * sub_frac;
+            let tau_sub = tau / self.max_substeps as f64;
             let shift_tau = shift * sub_frac;
             let scale_tau = scale * sub_frac;
-            // use the leja points scaled down by tau to evaluate the
-            // divided differences
-            // for the smaller spectrum of tau*h*A  compared to the full step h*A
+            // Scale the prepared spectrum to the substep.
             let coeffs = self.leja_poly_coeffs(&lp, shift_tau, scale_tau, 1.0);
+            let mut first_prefix = fn_init_prefix(tau_sub, scale_tau);
             for i in 0..self.max_substeps {
                 println!("substep: {} / {}", i + 1, self.max_substeps);
+                let prefix = first_prefix.take();
 
                 let (_conv, _iters) = self.complex_conj_leja_expmv(
                     w.as_mut(),
@@ -1750,7 +1634,8 @@ impl LejaPhiEval {
                     shift_tau,
                     scale_tau,
                     coeffs.as_ref(),
-                    i == 0,
+                    prefix,
+                    i == 0 && self.krylov_reuse && self.prepared_reuse,
                 );
 
                 println!(
@@ -1804,8 +1689,7 @@ impl LejaPhiEval {
     /// $[a, b]$ and imaginary extent $[-c, c]$ (see [`shift_scale_leja`]).
     /// The `splice_lp` points are inserted into the rescaled sequence at
     /// `splice_idx` without any rescaling. If `p > 0`, `p` zero points are
-    /// then prepended (see [`LejaPoints::prepend_zeros`]) and the number of
-    /// prepended zeros is set to `p`.
+    /// then prepended (see [`LejaPoints::prepend_zeros`]).
     ///
     /// # Arguments
     ///
@@ -1830,19 +1714,20 @@ impl LejaPhiEval {
         let last_lp = leja_x.slice(splice_idx, leja_x.n_leja());
         // splice into final sequence
         let mut leja_x_ext = first_lp.concat(vec![&splice_lp, &last_lp]);
-        self.p = p;
         if p > 0 {
             leja_x_ext = leja_x_ext.prepend_zeros(p, shift, scale);
         }
         self.leja_x = leja_x_ext;
+        self.tay_prefix = None;
+        self.prepared_reuse = false;
+        self.prepared_tau = None;
     }
 
     /// Set the shift and scale parameters.
     ///
     /// The base leja sequence is rescaled to bound the region with real extent
     /// $[a, b]$ and imaginary extent $[-c, c]$ (see [`shift_scale_leja`]).
-    /// If `p > 0`, `p` zero points are then prepended and the number of
-    /// prepended zeros is set to `p`.
+    /// If `p > 0`, `p` zero points are then prepended.
     ///
     /// # Arguments
     ///
@@ -1852,11 +1737,13 @@ impl LejaPhiEval {
     /// * `p` - number of zeros to prepend to the sequence
     pub fn update_leja(&mut self, a: f64, b: f64, c: f64, p: usize) {
         let (mut leja_x, shift, scale) = self.leja_base.rescale(a, b, c);
-        self.p = p;
         if p > 0 {
             leja_x = leja_x.prepend_zeros(p, shift, scale);
         }
         self.leja_x = leja_x;
+        self.tay_prefix = None;
+        self.prepared_reuse = false;
+        self.prepared_tau = None;
     }
 }
 
@@ -1870,19 +1757,11 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         _par: faer::Par,
     ) -> Mat<f64> {
         ext_a_dt.assert_orders(ks);
-        let clock = std::time::Instant::now();
-        let reuse = self.krylov_reuse;
-        let prefix = if !self.prepared_reuse {
-            self.krylov_reuse = false;
-            self.tay_prefix.take()
-        } else {
-            None
-        };
-        let res = self.leja_expmv_substep(ext_a_dt, tau, vb);
-        self.krylov_reuse = reuse;
-        if prefix.is_some() {
-            self.tay_prefix = prefix;
+        if self.prepared_tau.is_some_and(|prepared_tau| prepared_tau != tau) {
+            self.apply_prepare(ext_a_dt, tau, vb, ks, _par);
         }
+        let clock = std::time::Instant::now();
+        let res = self.leja_expmv_substep(ext_a_dt, tau, vb);
         println!("phi_k_v apply time (s): {}", clock.elapsed().as_secs_f64());
         res
     }
@@ -1901,11 +1780,9 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         let ext_a_dt = DynRefExtendedLinOp::new(1.0, a_dt, &vbk, &ks);
         // compute phi_k(a_dt)*v
         let reuse = self.krylov_reuse;
-        let prefix = self.tay_prefix.take();
         self.krylov_reuse = false;
         let res = self.leja_expmv_substep(&ext_a_dt, tau, &vbk);
         self.krylov_reuse = reuse;
-        self.tay_prefix = prefix;
         println!("phi_k apply time (s): {}", clock.elapsed().as_secs_f64());
         res
     }
@@ -1918,22 +1795,25 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
     /// nil-potent block of the extended linear operator.
     ///
     /// Computes $p = \max_j k_j$ Taylor-block iterates
-    /// $w_j = \tilde{A}_^j \tilde{v}$ ($j = 1, \ldots, p$), where `ext_a_dt` is
-    /// $\tilde{A}$. Uses the upper block of $w_p$ as the Arnoldi starting vector
-    /// (correct per BAMPHI section 3), and cache the iterates for
-    /// zero-duplication reuse in the subsequent `apply_phi_k_v` call.
+    /// $w_j = (s \tilde{A})^j \tilde{v}$, where $s$ is `tau` divided by the
+    /// number of substeps, or `tau` when substepping is disabled. Uses the
+    /// upper block of $w_p$ as the Arnoldi starting vector and caches $w_p$
+    /// and the accumulated prefix for the first substep.
+    /// Spectrum bounds and the Hessenberg matrix are prepared for $\Delta t A$;
+    /// `tau` is applied during polynomial evaluation.
+    /// A change in `tau` passed to `apply_phi_k_v` triggers preparation again.
     ///
     /// # Arguments
     ///
-    /// * `ext_a_dt` - extended operator built using `vb` and `ks`
-    /// * `tau` - additional scale applied to the entire extended operator
+    /// * `ext_a_dt` - extended operator, $\tilde A$, built using `vb` and `ks`
+    /// * `tau` - additional scale applied to the entire extended operator, typically in (0, 1]
     /// * `vb` - slice of vectors used to build the extended operator
     /// * `ks` - slice of phi-function orders, one per vector in `vb`
     /// * `_par` - unused; operator applications use global parallelism
     fn apply_prepare(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
-        _tau: f64,
+        tau: f64,
         vb: &[MatRef<'_, f64>],
         ks: &[usize],
         _par: faer::Par,
@@ -1942,38 +1822,39 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         println!("=== Updating Spectrum Parameters ===");
 
         ext_a_dt.assert_orders(ks);
+        let (u, _) = ext_a_dt.get_v(vb);
+        if tau == 0.0 {
+            self.tay_prefix = None;
+            self.prepared_reuse = false;
+            self.prepared_tau = Some(tau);
+            return;
+        }
         let a_lo = ext_a_dt.inner_lop();
         let dt = ext_a_dt.dt;
         let p_eff = *ks.iter().max().expect("at least one order is required");
-        let (mut w, _) = ext_a_dt.get_v(vb);
-        let par = faer::get_global_parallelism();
-        let mut mem = MemBuffer::new(ext_a_dt.apply_scratch(1, par));
-        let mut tay_vecs = Vec::with_capacity(p_eff);
-        for _ in 0..p_eff {
-            let mut out = faer::Mat::zeros(ext_a_dt.nrows(), 1);
-            ext_a_dt.apply(out.as_mut(), w.as_ref(), par, MemStack::new(&mut mem));
-            w = out;
-            tay_vecs.push(w.clone());
-        }
+        let sub_tau = if self.max_substeps == 0 { tau } else { tau / self.max_substeps as f64 };
+        let (prefix, w) = taylor_prefix(ext_a_dt, sub_tau, u.as_ref(), p_eff);
         let mut v0 = w.get(0..a_lo.nrows(), ..).to_owned();
         if v0.norm_l2() == 0.0 {
             v0 = Mat::ones(a_lo.nrows(), 1);
         }
-        self.tay_prefix = if self.krylov_reuse && p_eff > 0 { Some(tay_vecs) } else { None };
-        self.prepared_reuse = self.krylov_reuse;
         self.leja_ellipse_adapter.update(a_lo, v0.as_ref(), dt, self.krylov_reuse);
 
         // update the leja ellipse parameters
         let (a, b, c) = self.leja_ellipse_adapter.get_bounds();
-        match (self.krylov_reuse, self.leja_ellipse_adapter.get_ritz_leja()) {
-            (true, Some(lp_ritz)) => self.update_leja_splice(a, b, c, p_eff, 0, lp_ritz),
-            _ => {
-                self.update_leja(a, b, c, 0);
-            }
+        let lp_ritz = if self.krylov_reuse { self.leja_ellipse_adapter.get_ritz_leja() } else { None };
+        let prepared_reuse = lp_ritz.is_some();
+        if let Some(lp_ritz) = lp_ritz {
+            self.update_leja_splice(a, b, c, p_eff, 0, lp_ritz);
+        } else {
+            self.update_leja(a, b, c, 0);
         }
+        self.tay_prefix = if prepared_reuse { Some((sub_tau, prefix, w)) } else { None };
+        self.prepared_reuse = prepared_reuse;
+        self.prepared_tau = Some(tau);
         println!(
             "Spectrum params: a: {:0.6e}, b: {:0.6e}, c: {:0.6e}, p: {}",
-            a, b, c, self.p
+            a, b, c, if prepared_reuse { p_eff } else { 0 }
         );
         println!("apply_prepare time (s): {}", clock.elapsed().as_secs_f64());
     }
@@ -2061,8 +1942,9 @@ pub trait GetSpectrumBounds {
 /// matrix generated by (incomplete orthogonalization) Arnoldi iteration, see
 /// [`spectrum_arnoldi_iom`]. The estimate is only recomputed when the norm of
 /// the operator applied to a vector of ones changes by more than a tolerance,
-/// or when an update is forced. The Krylov subspace and the ritz values are
-/// stored and can be reused by the leja polynomial evaluator.
+/// when the operator scale changes, or when an update is forced. The Krylov
+/// subspace and the ritz values are stored and can be reused by the leja
+/// polynomial evaluator.
 #[derive(Clone, Debug)]
 pub struct LejaEllipseAdapterArnoldiIOM {
     // spectrum parameters
@@ -2071,6 +1953,7 @@ pub struct LejaEllipseAdapterArnoldiIOM {
     c: f64,
     // spectrum analysis settings
     spec_norm: f64,
+    spec_scale: Option<f64>,
     spec_norm_tol: f64,
     spec_iters: usize,
     spec_iom: usize,
@@ -2117,6 +2000,7 @@ impl LejaEllipseAdapterArnoldiIOM {
             b,
             c,
             spec_norm: 0.0,
+            spec_scale: None,
             spec_norm_tol,
             spec_iters,
             spec_iom,
@@ -2145,7 +2029,7 @@ impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
             "Spec norm diff: {:0.4e}, force update: {force_update}",
             norm_diff
         );
-        if norm_diff > self.spec_norm_tol || force_update {
+        if norm_diff > self.spec_norm_tol || self.spec_scale != Some(scale) || force_update {
             let (fit_a, fit_b, fit_c, ritz_re, ritz_im, q, h) = spectrum_arnoldi_iom(
                 a_lo,
                 v.as_ref(),
@@ -2163,6 +2047,7 @@ impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
             self.b = b;
             self.c = c;
             self.spec_norm = spec_norm;
+            self.spec_scale = Some(scale);
             self.arnld_q = Some(q);
             self.arnld_h = Some(h);
             self.ritz_re = Some(ritz_re);
@@ -2744,6 +2629,61 @@ mod test_matexp_leja {
     }
 
     #[test]
+    fn test_taylor_prefix_uses_scaled_extended_operator() {
+        let a = faer::mat![[-2.0]];
+        let v0 = faer::mat![[2.0]];
+        let v1 = faer::mat![[3.0]];
+        let v2 = faer::mat![[4.0]];
+        let vb = [v0.as_ref(), v1.as_ref(), v2.as_ref()];
+        let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &[0, 1, 2]);
+        let (u, _) = ext.get_v(&vb);
+        let eval = LejaPhiEval::new(
+            LejaPoints::new_from_lib("leja_circle"), 20, 1e-8, "clapm", "dd_taylor",
+            false, Box::new(LejaEllipseAdapterStatic::new(-1.0, 0.0, 0.0)),
+        );
+        let (sum, w) = taylor_prefix(&ext, 0.3, u.as_ref(), 2);
+        mat_mat_approx_eq(sum.as_ref(), faer::mat![[2.3], [0.3], [1.0]].as_ref(), 1e-14);
+        mat_mat_approx_eq(w.as_ref(), faer::mat![[0.27], [0.0], [0.0]].as_ref(), 1e-14);
+        let (sum0, w0) = taylor_prefix(&ext, 0.3, u.as_ref(), 0);
+        assert_eq!(sum0.norm_max(), 0.0);
+        mat_mat_approx_eq(w0.as_ref(), u.as_ref(), 1e-14);
+    }
+
+    #[test]
+    fn test_leja_continues_taylor_prefix_without_krylov() {
+        let a = faer::mat![[-2.0]];
+        let v0 = faer::mat![[2.0]];
+        let v1 = faer::mat![[3.0]];
+        let v2 = faer::mat![[4.0]];
+        let vb = [v0.as_ref(), v1.as_ref(), v2.as_ref()];
+        let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &[0, 1, 2]);
+        let (u, _) = ext.get_v(&vb);
+        let tau: f64 = 0.3;
+        let exp = (-tau).exp();
+        let expected = 2.0 * exp + 3.0 * (1.0 - exp) + 4.0 * (exp - 1.0 + tau);
+        let mut eval = LejaPhiEval::new(
+            LejaPoints::new_from_lib("leja_circle"), 40, 1e-13, "clapm", "dd_taylor",
+            false, Box::new(LejaEllipseAdapterStatic::new(-1.0, 0.0, 1.0)),
+        );
+        for p in [0, 2] {
+            eval.update_leja(-1.0, 0.0, 1.0, p);
+            let (shift, scale) = eval.leja_ellipse_adapter.get_shift_scale();
+            let coeffs = eval.leja_poly_coeffs(&eval.leja_x.slice(0, eval.m), shift, scale, 1.0);
+            let (prefix, w) = taylor_prefix(&ext, tau, u.as_ref(), p);
+            let vm = faer::Scale(1.0 / scale.powi(p as i32)) * w.as_ref();
+            for use_krylov in [false, true] {
+                let mut result = Mat::zeros(u.nrows(), 1);
+                let (converged, _) = eval.complex_conj_leja_expmv(
+                    result.as_mut(), &ext, tau, u.as_ref(), shift, scale, coeffs.as_ref(),
+                    Some((p, prefix.clone(), vm.clone())), use_krylov,
+                );
+                assert!(converged);
+                assert!((result[(0, 0)] - expected).abs() < 1e-12, "p={p}, use_krylov={use_krylov}");
+            }
+        }
+    }
+
+    #[test]
     fn test_taylor_expmv() {
         // test that exp(dt*A)*v products can be computed by a
         // taylor polynomial method.
@@ -2774,7 +2714,6 @@ mod test_matexp_leja {
             1.0,
             test_v.as_ref(),
             0.0,
-            1.0,
             20,
         );
         println!("{:?}", expmv_tay_dense.as_ref());
@@ -2864,8 +2803,8 @@ mod test_matexp_leja {
         let dt = 1.0;
         let ks = vec![0];
         let ext_b_lo = DynRefExtendedLinOp::new(dt, &test_b, &test_vb, &ks);
-        leja_phikv_eval.apply_prepare(&ext_b_lo, dt, &test_vb, &ks, faer::Par::Seq);
-        let phi0mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, dt, &test_vb, &ks, faer::Par::Seq);
+        leja_phikv_eval.apply_prepare(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
+        let phi0mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
 
         // Ensure results are consistent with pade methods.
         let phi0mv_pade_dense = matexp(test_b.as_ref(), 1.0, faer::Par::Seq) * test_v.as_ref();
@@ -2880,7 +2819,7 @@ mod test_matexp_leja {
         // compute phi_0(dt*A)*b0 + ... phi_k(dt*A)*bk
         let ks = vec![0, 1];
         let ext_b_lo = DynRefExtendedLinOp::new(dt, &test_b, &test_vb, &ks);
-        let phi1mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, dt, &test_vb, &ks, faer::Par::Seq);
+        let phi1mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
 
         // Ensure results are consistent with pade methods.
         let phi1mv_pade_dense = phi(test_b.as_ref(), 1, faer::Par::Seq) * test_v.as_ref();
@@ -2932,7 +2871,7 @@ mod test_matexp_leja {
         // compute phi_0(dt*A)*b0
         let ks = vec![0];
         let ext_b_lo = DynRefExtendedLinOp::new(dt, &test_b, &test_vb, &ks);
-        leja_phikv_eval.apply_prepare(&ext_b_lo, dt, &test_vb, &ks, faer::Par::Seq);
+        leja_phikv_eval.apply_prepare(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
         leja_phikv_eval.set_max_substeps(max_substeps);
         let phi0mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
 
@@ -2949,7 +2888,7 @@ mod test_matexp_leja {
         // compute phi_0(dt*A)*b0 + ... phi_k(dt*A)*bk
         let ks = vec![0, 1];
         let ext_b_lo = DynRefExtendedLinOp::new(dt, &test_b, &test_vb, &ks);
-        leja_phikv_eval.apply_prepare(&ext_b_lo, dt, &test_vb, &ks, faer::Par::Seq);
+        leja_phikv_eval.apply_prepare(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
         leja_phikv_eval.set_max_substeps(max_substeps);
         let phi1mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
 
@@ -2966,7 +2905,7 @@ mod test_matexp_leja {
         // compute phi_0(dt*A)*b0 + ... phi_k(dt*A)*bk
         let ks = vec![0, 1, 2];
         let ext_b_lo = DynRefExtendedLinOp::new(dt, &test_b, &test_vb, &ks);
-        leja_phikv_eval.apply_prepare(&ext_b_lo, dt, &test_vb, &ks, faer::Par::Seq);
+        leja_phikv_eval.apply_prepare(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
         leja_phikv_eval.set_max_substeps(max_substeps);
         let phi2mv_leja_pm: Mat<f64> = leja_phikv_eval.apply_phi_k_v(&ext_b_lo, 1.0, &test_vb, &ks, faer::Par::Seq);
 
@@ -3168,6 +3107,16 @@ mod test_matexp_leja {
         _test_dd_phi(a, b, c, 1.0, 100, 1e-10);
         _test_dd_phi(a, b, c, 1.0, 60, 1e-10);
         _test_dd_phi(a, b, c, 1.0, 100, 1e-10);
+    }
+
+    #[test]
+    fn test_dd_phi_negative_scale() {
+        let lp = LejaPoints::new_from_lib("leja_circle").slice(0, 40);
+        let expected = dd_taylor(&lp, -20.0, -20.0, 1.0, 32, 0);
+        let actual = dd_phi(&lp, -20.0, -20.0, 1.0, 32, 0);
+        for i in 0..lp.n_leja() {
+            assert!((actual[i] - expected[i]).abs() < 1e-8 * expected[i].abs().max(1.0));
+        }
     }
 
     #[test]

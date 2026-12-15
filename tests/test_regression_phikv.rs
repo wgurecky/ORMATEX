@@ -123,7 +123,7 @@ fn _case_s3_phikv(krylov_reuse: bool, k: usize) {
     let ext_jac_lo = DynRefExtendedLinOp::new(dt, &jac_sparse, &vb_vec, &ks);
 
     // Prepare the evaluator with the correct extended operator
-    leja_eval.apply_prepare(&ext_jac_lo, dt, &vb_vec, &ks, faer::Par::Seq);
+    leja_eval.apply_prepare(&ext_jac_lo, 1.0, &vb_vec, &ks, faer::Par::Seq);
 
     println!("n_ritz: {}", leja_eval.leja_ellipse_adapter.n_ritz());
     println!(
