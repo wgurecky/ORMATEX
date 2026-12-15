@@ -20,10 +20,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 import warnings
-from typing import Callable, Tuple
+from typing import Callable
 from dataclasses import dataclass
 
 from ormatex_py.phi_evaluator import (
@@ -326,7 +325,7 @@ class ExpRBIntegrator(IntegrateSys):
         sys_jac_lop, fyt, fytt = ExpRBIntegrator._init_step(
             t, yt, self.sys, frhs_kwargs, self.tol_fdt)
 
-        phi_rhs_0: Tuple
+        phi_rhs_0: tuple
         if self.tol_fdt >= 0. and jnp.linalg.norm(fytt, ord=jax.numpy.inf) > self.tol_fdt:
             phi_plan = PhiPlan(dt, (dt, dt), ((1, 2), (3,)))
             phi_rhs_0 = (fyt, dt*fytt)
@@ -470,8 +469,8 @@ class ExpRBIntegrator(IntegrateSys):
 
         # 1st stage
         # prepare PhiEvaluator arguments
-        s1_k: Tuple = (1,)         # Phi function order
-        s1_b: Tuple = (dt * fyt,)  # Phi RHS
+        s1_k: tuple = (1,)         # Phi function order
+        s1_b: tuple = (dt * fyt,)  # Phi RHS
 
         # check for nonautonomous system
         if self.tol_fdt >= 0.:
@@ -529,7 +528,6 @@ class ExpRBIntegrator(IntegrateSys):
         if len(self.y_hist) < 2 and self.method.startswith("epi3"):
             return self._valid_methods["exprb3"](self, dt, frhs_kwargs)
         elif len(self.y_hist) < 3 and self.method.startswith("epi4"):
-            print("fallback" , len(self.y_hist))
             return self._valid_methods["exprb4"](self, dt, frhs_kwargs)
         else:
             return self._valid_methods[self.method](self, dt, frhs_kwargs)
@@ -722,42 +720,80 @@ class ExpLejaIntegrator(IntegrateSys):
             return self._valid_methods[self.method](self, dt, frhs_kwargs)
 
 
+CKS = tuple[tuple[float, tuple[int, ...]], ...]
+
 @IntegrateSys.populate_valid_methods
 class ExpSplitIntegrator(IntegrateSys):
 
     _deprecated_methods: dict[str, IntegrateMethod] = {
+        # TODO dedicated dense methods are still faster than ordinary with "dense" phi_method, so keep tgem for now
+        # "exp2_dense": ObsoleteMethod(["exp2"], 2, "dense"),
     }
 
     # initialize valid methods with deprecated versions
     # the actual non-deprecated methods are populated using the class decorator
     _valid_methods: dict[str, IntegrateMethod] = IntegrateSys._valid_methods | _deprecated_methods
 
-    def __init__(self, sys: OdeSplitSys, t0: float, y0: jax.Array, method="exp3", **kwargs):
+    def __init__(self, sys: OdeSplitSys, t0: float, y0: jax.Array, method="exp2", phi_method=None, **kwargs):
+        # Exponential integration method
         self.method = method
-        if not self.method in self._valid_methods.keys():
-            raise AttributeError
-        order = self._valid_methods[self.method].order
-        super().__init__(sys, t0, y0, order, method, **kwargs)
 
-        self.max_krylov_dim = kwargs.get("max_krylov_dim", 100)
-        self.iom = kwargs.get("iom", 200)
+        # handle deprecated methods
+        if self.method in self._deprecated_methods.keys():
+            replacement_method = self._deprecated_methods[self.method].names[0]
+            self.phi_method = self._deprecated_methods[self.method].default_phi
+            warnings.warn(f"'{self.method}' is deprecated, please use "
+                          f"'{replacement_method}' with phi_method='{self.phi_method}'.")
+            if phi_method is not None:
+                warnings.warn(f"Using hardcoded phi_method '{self.phi_method}'"
+                              f"for method '{self.method}' not {phi_method=}.")
+            self.method = replacement_method
+        else:
+            # ensure that a phi_evaluator default is set
+            self.phi_method = phi_method or self._valid_methods[self.method].default_phi
+
+        if self.method not in self._valid_methods.keys():
+            raise AttributeError(f"{self.method} not in {self._valid_methods}")
+
+        # construct PhiEvaluator
+        self.phi_method = self.phi_method or "krylov"
+        self.Phi = PhiEvaluator(method=self.phi_method, sys_lop=None, **kwargs)
+
+        order = self._valid_methods[self.method].order
+        super().__init__(sys, t0, y0, order, self.method, **kwargs)
 
         # TODO: used to check if dense phiL matrices need updating
-        self._cached_dt: float | None = None
+        self._cached_cks: CKS = tuple()
+        self._cached_dt: float = 0.0
 
     def reset_ic(self, t0: float, y0: jax.Array):
         super().reset_ic(t0, y0)
-        self._cached_dt = None
+        self._cached_cks = tuple()
 
-    def _remf(self, tr: float, yr: jax.Array,
-              frhs_yt: jax.Array, sys_lop: LinOp, v=0.0):
+    @staticmethod
+    @jax.jit
+    def _remf(tr: float, yr: jax.Array, yt: jax.Array,
+              fyt: jax.Array, sys_frhs: Callable, sys_lop: LinOp, v=0.0):
         r"""
         Computes remainder R(yr) = frhs(yr) - frhs(yt) - L*(yr-yt)
         """
-        yt = self.y_hist[0]
-        frhs_yr = self.sys.frhs(tr, yr)
+        frhs_yr = sys_frhs(tr, yr)
         L_yd = sys_lop(yr - yt)
-        return frhs_yr - frhs_yt - L_yd
+        return frhs_yr - fyt - L_yd
+
+    def _update_PhiEvaluator(self, dt: float, cks: CKS):
+        if not (cks == self._cached_cks and self._cached_dt == dt):
+            # TODO: L is only evaluated the first step (t0, y0) or if dt changes.
+            #   for some examples, want to update L once t or y changes substantially
+            self._cached_sys_lop = self.sys.fl(self.t, self.y_hist[0])
+            phi_plan = PhiPlan(
+                dt,
+                tuple(dt*c for c, _ in cks),
+                tuple((*ks,) for _, ks in cks)
+            )
+            self.Phi.set_lop(self._cached_sys_lop, phi_plan)
+            self._cached_dt = dt
+            self._cached_cks = cks
 
     @IntegrateSys.register_method(["exp1"], 1)
     def _step_exp1(self, dt: float) -> StepResult:
@@ -768,11 +804,14 @@ class ExpSplitIntegrator(IntegrateSys):
         """
         t = self.t
         yt = self.y_hist[0]
-        sys_lop = self.sys.fl(t, yt)
+
+        cks = ((1., (1,)),)
+        self._update_PhiEvaluator(dt, cks)
+
         fyt = self.sys.frhs(t, yt)
-        fyt_dt = fyt * dt
-        y_new = yt + phi_linop(
-                sys_lop, dt, fyt_dt, 1, self.max_krylov_dim, self.iom)
+        y_update = self.Phi.eval_phis_plan((fyt,), step=0)
+        y_new = yt + dt * y_update
+
         # no error est. avail
         y_err = -1.
         return StepResult(t+dt, dt, y_new, y_err)
@@ -788,21 +827,21 @@ class ExpSplitIntegrator(IntegrateSys):
         t = self.t
         yt = self.y_hist[0]
 
-        sys_lop = self.sys.fl(t, yt)
-        fyt = self.sys.frhs(t, yt)
+        c2 = 2./3. # constant between 0 and 1
 
-        c2 = 1. #constant between 0 and 1
+        cks = ((c2, (1,)),
+               (1., (1, 2)))
+        self._update_PhiEvaluator(dt, cks)
+
+        fyt = self.sys.frhs(t, yt)
 
         # 2nd stage
         t_2 = t + c2*dt
-        y_2 = yt + phi_linop(sys_lop, c2*dt, c2*dt*fyt, 1,
-                             self.max_krylov_dim, self.iom)
-        r_2 = self._remf(t_2, y_2, fyt, sys_lop)
+        y_2 = yt + dt * self.Phi.eval_phis_plan((c2*fyt,), step=0)
+        r_2 = self._remf(t_2, y_2, yt, fyt, self.sys.frhs, self._cached_sys_lop)
 
         # compute final update
-        ## TODO: only valid for c2=1., otherwise reuse Krylov, or use KIOPS
-        y_new = y_2 + phi_linop(sys_lop, dt, r_2 * dt/c2, 2,
-                                self.max_krylov_dim, self.iom)
+        y_new = yt + dt * self.Phi.eval_phis_plan((fyt, r_2/c2), step=1)
 
         # TODO: error estimate by comparing y_2 and y_new?
         y_err = -1.0
@@ -820,36 +859,90 @@ class ExpSplitIntegrator(IntegrateSys):
         t = self.t
         yt = self.y_hist[0]
 
-        sys_lop = self.sys.fl(t, yt)
-        fyt = self.sys.frhs(t, yt)
+        c2 = 2./3. # constant between 0 and 1
+        c3 = 2./3. # must be 2/3
+        cks = ((c2,    (1,)),
+               (2./3., (1, 2)),
+               (1.,    (1, 2)))
+        self._update_PhiEvaluator(dt, cks)
 
-        c2 = 2./3. #constant between 0 and 1
+        fyt = self.sys.frhs(t, yt)
 
         # 2nd stage
         t_2 = t + c2*dt
-        y_2 = yt + phi_linop(sys_lop, dt*c2, fyt*dt*c2, 1,
-                             self.max_krylov_dim, self.iom)
-        r_2 = self._remf(t_2, y_2, fyt, sys_lop)
+        y_2 = yt + dt * self.Phi.eval_phis_plan((c2*fyt,), step=0)
+        r_2 = self._remf(t_2, y_2, yt, fyt, self.sys.frhs, self._cached_sys_lop)
 
         # 3rd stage
-        ## TODO: only valid for c2=2/3, otherwise reuse Krylov, or use KIOPS
-        t_3 = t + (2./3.)*dt
-        y_3 = y_2 + phi_linop(sys_lop, dt*(2./3.), r_2 * dt*(4./9./c2), 2,
-                              self.max_krylov_dim, self.iom)
-        r_3 = self._remf(t_3, y_3, fyt, sys_lop)
+        t_3 = t + c3*dt
+        y_3 = yt + dt * self.Phi.eval_phis_plan((c3*fyt, (4./9./c2)*r_2), step=1)
+        r_3 = self._remf(t_3, y_3, yt, fyt, self.sys.frhs, self._cached_sys_lop)
 
         # compute final update
-        y_new = yt \
-              + phi_linop(sys_lop, dt, fyt*dt, 1, self.max_krylov_dim, self.iom) \
-              + phi_linop(sys_lop, dt, r_3*dt*(3./2.), 2, self.max_krylov_dim, self.iom)
+        y_new = yt + dt * self.Phi.eval_phis_plan((fyt, (3./2.)*r_3), step=2)
 
         # TODO: embedded error estimate?
         y_err = -1.0
 
         return StepResult(t+dt, dt, y_new, y_err)
 
-    def _update_dense_phiLs(self, dt: float, cks: list[tuple[float,list[int]]]):
-        if not (self._cached_dt and self._cached_dt == dt):
+    @IntegrateSys.register_method(["etdab2"], 2)
+    def _step_etdab2(self, dt: float) -> StepResult:
+        r"""
+        Computes the solution update by:
+        y_{t+1} = y_t + dt*(\varphi_1(dt*L)F(t, y_t) - \varphi_2(dt*L)R_2)
+        """
+        t = self.t
+        yt = self.y_hist[0]
+        tp = self.t_hist[1]
+        yp = self.y_hist[1]
+
+        cks = ((1., (1, 2)),)
+        self._update_PhiEvaluator(dt, cks)
+
+        fyt = self.sys.frhs(t, yt)
+        rp = self._remf(tp, yp, yt, fyt, self.sys.frhs, self._cached_sys_lop)
+
+        y_new = yt + dt * self.Phi.eval_phis_plan((fyt, -rp), step=0)
+
+        # TODO: embedded error estimate?
+        y_err = -1.
+
+        return StepResult(t+dt, dt, y_new, y_err)
+
+    @IntegrateSys.register_method(["etdab3"], 3)
+    def _step_etdab3(self, dt: float) -> StepResult:
+        r"""
+        Computes the solution update by:
+        y_{t+1} = y_t + dt * (
+            \varphi_1(dt*L)F(t, y_t)
+          - 2*(\varphi_2(dt*L) + \varphi_3(dt*L)) R_2
+          + (0.5*\varphi_2(dt*L) + \varphi_3(dt*L)) R_3
+        )
+        """
+        t = self.t
+        yt = self.y_hist[0]
+        tp = self.t_hist[1]
+        yp = self.y_hist[1]
+        tpp = self.t_hist[2]
+        ypp = self.y_hist[2]
+
+        cks = ((1., (1, 2, 3)),)
+        self._update_PhiEvaluator(dt, cks)
+
+        fyt = self.sys.frhs(t, yt)
+        rp = self._remf(tp, yp, yt, fyt, self.sys.frhs, self._cached_sys_lop)
+        rpp = self._remf(tpp, ypp, yt, fyt, self.sys.frhs, self._cached_sys_lop)
+
+        y_new = yt + dt * self.Phi.eval_phis_plan((fyt, -2*rp + 0.5*rpp, -2*rp + rpp), step=0)
+
+        # TODO: embedded error estimate?
+        y_err = -1.
+
+        return StepResult(t+dt, dt, y_new, y_err)
+
+    def _update_dense_phiLs(self, dt: float, cks: CKS):
+        if not (hasattr(self, "_cached_phiLs") and self._cached_cks == cks and self._cached_dt == dt):
             # TODO: L is only evaluated the first step (t0, y0) or if dt changes.
             #   for some examples, want to update L once t or y changes substantially
             self._cached_sys_lop = self.sys.fl(self.t, self.y_hist[0])
@@ -861,8 +954,10 @@ class ExpSplitIntegrator(IntegrateSys):
                 phikLs = f_phi_k_sq_all(dt*c*L, max(ks))
                 #phikLs = f_phi_k_ext(dt*c*L, max(ks), return_all=True)
                 for k in ks:
-                    self._cached_phiLs[(c,k)] = phikLs[k]
+                    self._cached_phiLs[(c, k)] = phikLs[k]
+
             self._cached_dt = dt
+            self._cached_cks = cks
 
         return self._cached_phiLs
 
@@ -886,7 +981,7 @@ class ExpSplitIntegrator(IntegrateSys):
         t = self.t
         yt = self.y_hist[0]
 
-        cks = [(1.,[1])]
+        cks = ((1., (1,)),)
         phiLs = self._update_dense_phiLs(dt, cks)
 
         y_new, y_err = ExpSplitIntegrator._step_exp1_jit(t, yt, dt, self.sys, phiLs)
@@ -894,7 +989,7 @@ class ExpSplitIntegrator(IntegrateSys):
         return StepResult(t+dt, dt, y_new, y_err)
 
     @staticmethod
-    @partial(jax.jit, static_argnames=('c2', ))
+    @jax.jit(static_argnames=('c2', ))
     def _step_exp2_jit(t, yt, dt, sys, sys_lop, phiLs, c2):
         print("jit-compiling exp2_dense kernel")
         fyt = sys.frhs(t, yt)
@@ -922,8 +1017,8 @@ class ExpSplitIntegrator(IntegrateSys):
         yt = self.y_hist[0]
 
         c2 = 2./3. #constant between 0 and 1
-        cks = [(c2, [1]),
-               (1., [1, 2])]
+        cks = ((c2, (1,)),
+               (1., (1, 2)))
         phiLs = self._update_dense_phiLs(dt, cks)
 
         y_new, y_err = ExpSplitIntegrator._step_exp2_jit(t, yt, dt, self.sys, self._cached_sys_lop, phiLs, c2)
@@ -931,7 +1026,7 @@ class ExpSplitIntegrator(IntegrateSys):
         return StepResult(t+dt, dt, y_new, y_err)
 
     @staticmethod
-    @partial(jax.jit, static_argnames=('c2', 'c3'))
+    @jax.jit(static_argnames=('c2', 'c3'))
     def _step_exp3_jit(t, yt, dt, sys, sys_lop, phiLs, c2, c3):
         print("jit-compiling exp3_dense kernel")
 
@@ -957,7 +1052,7 @@ class ExpSplitIntegrator(IntegrateSys):
 
     @IntegrateSys.register_method(["exp3_dense"], 3)
     def _step_exp3_dense(self, dt: float) -> StepResult:
-        """
+        r"""
         Computes the solution update by:
         y_2 = y_t + c2*dt*\varphi_1(c2*dt*L)F(t, y_t)
         y_3 = y_t + (2/3)*dt*\varphi_1((2/3)*dt*L)F(t, y_t) + (4./9./c2)*dt*\varphi_2((2/3)*dt*L)R_2
@@ -968,14 +1063,53 @@ class ExpSplitIntegrator(IntegrateSys):
 
         c2 = 2./3. # constant between 0 and 1
         c3 = 2./3. # == 2./3.
-        cks = [(c2, [1]),
-               (c3, [1, 2]),
-               (1., [1, 2])]
+        cks = ((c2, (1,)),
+               (c3, (1, 2)),
+               (1., (1, 2)))
         phiLs = self._update_dense_phiLs(dt, cks)
 
         y_new, y_err = ExpSplitIntegrator._step_exp3_jit(t, yt, dt, self.sys, self._cached_sys_lop, phiLs, c2, c3)
 
         return StepResult(t+dt, dt, y_new, y_err)
 
+    @staticmethod
+    @jax.jit
+    def _step_etdab2_jit(t, yt, tp, yp, dt, sys, sys_lop, phiLs):
+        print("jit-compiling etdab2_dense kernel")
+
+        fyt = sys.frhs(t, yt)
+        rp = sys.frhs(tp, yp) - fyt - sys_lop(yp - yt)
+
+        y_err = yt + dt * (phiLs[(1., 1)] @ fyt)
+        y_new = y_err - dt * (phiLs[(1., 2)] @ rp)
+
+        return y_new, y_err
+
+    @IntegrateSys.register_method(["etdab2_dense"], 2)
+    def _step_etdab2_dense(self, dt: float) -> StepResult:
+        r"""
+        Computes the solution update by:
+        y_{t+1} = y_t + dt*(\varphi_1(dt*L)F(t, y_t) - \varphi_2(dt*L)R_2)
+        """
+        t = self.t
+        yt = self.y_hist[0]
+        tp = self.t_hist[1]
+        yp = self.y_hist[1]
+
+        cks = ((1., (1, 2)),)
+        phiLs = self._update_dense_phiLs(dt, cks)
+
+        y_new, y_err = ExpSplitIntegrator._step_etdab2_jit(t, yt, tp, yp, dt, self.sys, self._cached_sys_lop, phiLs)
+
+        return StepResult(t+dt, dt, y_new, y_err)
+
     def step(self, dt: float, frhs_kwargs: dict = {}) -> StepResult:
-        return self._valid_methods[self.method](self, dt)
+        if frhs_kwargs:
+            msg = f"ExpSplitIntegrator: frhs_kwargs not supported: {frhs_kwargs}"
+            raise NotImplementedError(msg)
+        if len(self.y_hist) < 2 and self.method.startswith("etdab2"):
+            return self._valid_methods["exp2"](self, dt)
+        elif len(self.y_hist) < 3 and self.method.startswith("etdab3"):
+            return self._valid_methods["exp3"](self, dt)
+        else:
+            return self._valid_methods[self.method](self, dt)

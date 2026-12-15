@@ -224,7 +224,7 @@ def main(method='epi3', phi_method='dense', do_plot=True, autonomous=True):
 
 def sweep_methods(phi_method='dense', autonomous=False):
     #methods = ["epi2_leja_im", "epi3_leja_im", "epi3", "exprb2", "exprb3", "pexprb4", "implicit_euler", "implicit_esdirk3"]
-    methods = ["epi3", "epi3v", "epi4", "exprb2", "exprb3", "pexprb4",]
+    methods = ["epi3", "epi3v", "epi4", "exp3", "exprb3", "etdab2", "etdab3"]
     plt.figure()
     for method in methods:
         err_dt, err, lb = main(method, phi_method=phi_method, do_plot=False, autonomous=autonomous)

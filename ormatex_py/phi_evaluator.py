@@ -406,7 +406,7 @@ class PhiEvaluatorPFD(PhiEvaluatorModule):
         phi_pfd = PhiEvaluator_PFD_Dense(cdtJ, self.pfd_method)
         return phi_pfd.apply(b, jnp.asarray(k))
 
-    @partial(jax.jit, static_argnames=('ks', ))
+    @jax.jit(static_argnames=('ks', ))
     def eval_phis(self, ks, cdt, bs):
         cdtJ = cdt * self.J
         bs = jnp.stack(bs, axis=1)
@@ -426,20 +426,34 @@ class PhiEvaluatorPFD(PhiEvaluatorModule):
 
 class PhiEvaluatorDense(PhiEvaluatorModule):
     J: jax.Array
+    phiJs_dict: dict[tuple[int, int], jax.Array]
 
     def __init__(self, sys_lop, phi_plan=None, **kwargs):
         super().__init__(sys_lop, phi_plan)
         self.J = self.sys_lop.dense()
+        self.phiJs_dict = {}
+        if phi_plan is not None:
+            cdts = {float(cdtp) for cdtp in phi_plan.cdts}
+            cdt_to_step = {
+                cdt: [
+                    step for step, cdtp in enumerate(phi_plan.cdts) if float(cdtp) == cdt
+                ] for cdt in cdts
+            }
+            for cdt, steps in cdt_to_step.items():
+                max_k = max(max(k for k in phi_plan.ks[step]) for step in steps)
+                cdtJ = cdt * self.J
+                phiJs = f_phi_k_sq_all(cdtJ, max_k)
+                for k, phiJ in enumerate(phiJs):
+                    for step in steps:
+                        self.phiJs_dict[(step, k)] = phiJ
 
-    @partial(jax.jit, static_argnames=('k', ))
+    @jax.jit(static_argnames=('k',))
     def eval_phi(self, k, cdt, b):
         return self.eval_phis((k,), cdt, (b,))
 
-    @partial(jax.jit, static_argnames=('ks', ))
+    @jax.jit(static_argnames=('ks',))
     def eval_phis(self, ks, cdt, bs):
-        # cdtJ = cdt * self.sys_lop.dense()
         cdtJ = cdt * self.J
-
         phiJs = f_phi_k_sq_all(cdtJ, max(ks))
 
         result = jnp.zeros(bs[0].shape)
@@ -448,11 +462,15 @@ class PhiEvaluatorDense(PhiEvaluatorModule):
 
         return result
 
-    @jax.jit(static_argnums=(2,))
+    @jax.jit(static_argnames=('step',))
     def eval_phis_plan(self, bs: jax.Array, step: int):
         ks = self.phi_plan.ks[step]
-        cdt = self.phi_plan.cdts[step]
-        return self.eval_phis(ks, cdt, bs)
+
+        result = jnp.zeros(bs[0].shape)
+        for it, k in enumerate(ks):
+            result += self.phiJs_dict[(step, k)] @ bs[it]
+
+        return result
 
 
 class PhiEvaluatorPFDRS(PhiEvaluatorModule):

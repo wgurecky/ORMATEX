@@ -129,7 +129,8 @@ def integrate(ode_sys: OdeSys, y0: jax.Array, t0: float, dt: float, nsteps: int,
         elif is_leja:
             sys_int = ExpLejaIntegrator(ode_sys, t0, y0, method=method, **kwargs)
         elif is_split:
-            sys_int = ExpSplitIntegrator(ode_sys, t0, y0, method=method, **kwargs)
+            sys_int = ExpSplitIntegrator(ode_sys, t0, y0, method=method, phi_method=phi_method, **kwargs)
+            method_str = f"{method}<{phi_method}>"
         elif is_rk:
             sys_int = RKIntegrator(ode_sys, t0, y0, method=method, **kwargs)
 
