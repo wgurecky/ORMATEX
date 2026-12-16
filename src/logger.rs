@@ -19,6 +19,10 @@
 //! collects the `log` crate messages emitted by the integrators. It is enabled
 //! from python through the `logging=True` keyword of the rust integrate wrapper.
 use flexi_logger::{FileSpec, Logger, LoggerHandle, WriteMode};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 
 /// Initialize the file logger.
 ///
@@ -51,4 +55,72 @@ pub fn init_logger() -> LoggerHandle {
         .unwrap();
     log::info!("ORMATEX Log");
     logger
+}
+
+
+/// Holds runtime performance statistics
+#[derive(Default)]
+struct PerfStat {
+    /// Number of times an function was called
+    count: u64,
+    /// Total cumulative runtime
+    total: Duration,
+}
+
+/// Global thread-safe runtime statistics HashMap.
+///
+/// This is intended as a lightweight profiling tool for use within
+/// the ORMATEX crate.
+static GLOBAL_PERF_LOG: LazyLock<Mutex<HashMap<&'static str, PerfStat>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Add a record to GLOBAL_PERF_LOG
+pub fn record(name: &'static str, elapsed: Duration) {
+    let mut map = GLOBAL_PERF_LOG.lock().unwrap();
+    let entry = map.entry(name).or_default();
+    entry.count += 1;
+    entry.total += elapsed;
+}
+
+/// Prints the GLOBAL_PERF_LOG in a formatted table
+pub fn print_perflog() {
+    let map = GLOBAL_PERF_LOG.lock().unwrap();
+    let mut entries: Vec<_> = map.iter().collect();
+    // Sort by the first 4 characters (handles UTF-8 and short strings safely)
+    entries.sort_by_key(|(k, _)| k.chars().take(4).collect::<String>());
+    for (name, s) in entries {
+        let avg = s.total / s.count as u32;
+        println!(
+            "{:<20} | count: {:<5} | avg: {:?} | total: {:?}",
+            name, s.count, avg, s.total
+        );
+    }
+}
+
+/// Macro to add walltime logging to a funciton call
+/// or code block for performance profiling and debugging.
+///
+/// Example use for a single fn call:
+///
+///    for _ in 0..10 {
+///        perflog!("module.fn_name", long_running_fn());
+///    }
+///    print_summary();
+///
+/// Example use to track runtime of a code block:
+///
+///    perflog!("module.logic_block_name", {
+///    fn_call_1();
+///    fn_call_2();
+///    fn_call_3();
+///    });
+///
+#[macro_export]
+macro_rules! perflog {
+    ($name:expr, $code:expr) => {{
+        let start = Instant::now();
+        let result = $code;
+        record($name, start.elapsed());
+        result
+    }};
 }

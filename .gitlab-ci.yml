@@ -1,22 +1,10 @@
 stages:
   - test
 
-before_script:
-  - echo "USER INFO"
-  - echo $PATH
-  - echo $USER
-  - uname -a
-  - which python
-  - which cargo
-  - python --version
-  - cargo --version
-  - python -m venv .venv
-  - source .venv/bin/activate
-
 variables:
   GIT_STRATEGY: clone
 
-debug:
+.test:
   stage: test
   only:
     - merge_requests
@@ -24,50 +12,75 @@ debug:
     - schedules
   tags:
     - linux
+
+.python:
+  extends: .test
+  before_script:
+    - python --version
+    - python -m venv .venv
+    - source .venv/bin/activate
+
+debug:
+  extends: .test
   artifacts:
     paths:
       - test.out
     expire_in: 1 week
     when: always
   script:
-    - cargo clean
-    - cargo update
     - cargo build
     - cargo test -- --nocapture |& tee test.out
+    - cargo build --all-features
+
+python_only:
+  extends: .python
+  script:
+    - pip install -e ".[plot,fem,diffrax]"
+    - python -c "from importlib.util import find_spec; assert find_spec('ormatex_py.ormatex') is None"
+    - pytest
 
 debug_py:
-  stage: test
-  only:
-    - merge_requests
-    - web
-    - schedules
-  tags:
-    - linux
+  extends: .python
   artifacts:
     paths:
       - test_py.out
     expire_in: 1 week
     when: always
   script:
-    - pip install -e .[plot,fem,diffrax,rust]
-    - maturin develop --release --features python
+    - pip install -e ".[plot,fem,diffrax,rust]"
+    - maturin develop --release
+    - python -c "from ormatex_py.ormatex import PySysWrapped, arnoldi_rs, integrate_wrapper_rs"
     - pytest |& tee test_py.out
 
 release:
-  stage: test
-  only:
-    - merge_requests
-    - web
-    - schedules
-  tags:
-    - linux
+  extends: .test
   artifacts:
     paths:
       - test_rel.out
     expire_in: 1 week
     when: always
   script:
-    - cargo clean
-    - cargo update
     - cargo build --release
     - cargo test --release |& tee test_rel.out
+
+rust_package:
+  extends: .test
+  script:
+    - |
+      cargo tree --all-features --prefix none > dependencies.txt
+      if grep -E '^(ormatex-rspy|pyo3|numpy|faer-ext) ' dependencies.txt; then
+        echo "Default Cargo builds must not include Python bindings or their dependencies."
+        exit 1
+      fi
+    - cargo package -p ormatex
+
+python_wheel:
+  extends: .python
+  script:
+    - pip install "maturin>=1.0,<2.0"
+    - maturin build --release -i python --out dist
+    - pip install dist/*.whl
+    # Ignore the checkout so only the installed wheel can provide the module.
+    - python -I -W error::UserWarning -c "import ormatex_py.matexp_phi_pfd_dict"
+    - python -I -c "from ormatex_py.ormatex import PySysWrapped, arnoldi_rs, integrate_wrapper_rs"
+    - python -I -m pytest --import-mode=importlib tests/test_rust_py.py

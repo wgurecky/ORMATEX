@@ -15,7 +15,7 @@
  */
 //! Python (pyo3) bindings for the Rust ORMATEX integrators.
 //!
-//! Built with the `python` feature and imported in python as
+//! Built with `maturin develop --release` and imported in Python as
 //! `ormatex_py.ormatex`. See the readme for module install and use. The
 //! high level python entry point is `ormatex_py.integrate_wrapper.integrate`
 //! with a method name ending in `_rs` (for example `method="epi2_rs"`), which
@@ -45,20 +45,20 @@ use faer_ext::*;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::arnoldi::arnoldi_lop;
-use crate::logger::init_logger;
-use crate::matexp_cauchy;
-use crate::matexp_leja::{complex_diag_leja_phikv_fitted, complex_diag_leja_phikv_static};
-use crate::matexp_pade::{phi_ext, PadeExpm};
-use crate::matexp_traits::DensePhikvEvaluator;
-use crate::newton::NewtonOptions;
-use crate::linear_solver::BicgstabSolver;
-use crate::integrator_builder::{
+use ormatex_core::arnoldi::arnoldi_lop;
+use ormatex_core::logger::init_logger;
+use ormatex_core::matexp_cauchy;
+use ormatex_core::matexp_leja::{complex_diag_leja_phikv_fitted, complex_diag_leja_phikv_static};
+use ormatex_core::matexp_pade::{phi_ext, PadeExpm};
+use ormatex_core::matexp_traits::DensePhikvEvaluator;
+use ormatex_core::newton::NewtonOptions;
+use ormatex_core::linear_solver::BicgstabSolver;
+use ormatex_core::integrator_builder::{
     BuiltIntegrator, DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
     ExplicitIntegratorBuilder, ExplicitMethod, ImplicitIntegratorBuilder, ImplicitMethod,
     KrylovOptions, LejaDdMethod, LejaOptions, LejaSpectrum, TaylorOptions,
 };
-use crate::ode_sys::*;
+use ormatex_core::ode_sys::*;
 
 use std::str::FromStr;
 
@@ -541,7 +541,7 @@ fn arnoldi_rs<'py>(
 
 /// Leja point evaluation of $\varphi_k(\Delta t D) v$ for a diagonal complex matrix $D$ with static spectrum bounds.
 ///
-/// Wraps [`crate::matexp_leja::complex_diag_leja_phikv_static`]; see it for details.
+/// Wraps [`ormatex_core::matexp_leja::complex_diag_leja_phikv_static`]; see it for details.
 ///
 /// # Arguments
 ///
@@ -609,7 +609,7 @@ fn complex_diag_leja_phikv_static_rs<'py>(
 
 /// Leja point evaluation of $\varphi_k(\Delta t D) v$ for a diagonal complex matrix $D$ with spectrum bounds fitted by Arnoldi iteration.
 ///
-/// Wraps [`crate::matexp_leja::complex_diag_leja_phikv_fitted`]; see it for details.
+/// Wraps [`ormatex_core::matexp_leja::complex_diag_leja_phikv_fitted`]; see it for details.
 ///
 /// # Arguments
 ///

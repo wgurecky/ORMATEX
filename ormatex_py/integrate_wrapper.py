@@ -143,7 +143,10 @@ def integrate(ode_sys: OdeSys, y0: jax.Array, t0: float, dt: float, nsteps: int,
         method_str = f"{method}<{phi_method}>"
         # try to integrate with rust ormatex integrators
         if not HAS_ORMATEX_RUST:
-            raise ImportError("import ormatex_py.ormatex failed. Rust ormatex bindings not found. Run: maturin develop --release --features python")
+            raise ImportError(
+                "Could not import ormatex_py.ormatex. Build the Rust bindings with "
+                "`maturin develop --release` from the ORMATEX repository root."
+            )
         if not isinstance(ode_sys, PySysWrapped):
             ode_sys = PySysWrapped(OdeSysNp(ode_sys))
         y_res, t_res = integrate_wrapper_rs(ode_sys, np.asarray(y0).reshape((-1, 1)),

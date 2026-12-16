@@ -81,9 +81,9 @@ Classic integrators:
 
 ### Python Only Install
 
-For a local development install, run:
+For a local Python/JAX development install without a Rust toolchain, run:
 
-    pip install -e .[plot,fem,diffrax]
+    pip install -e ".[plot,fem,diffrax]"
 
 After running the above, the python unit tests can be executed.
 From the project base directory (the directory this readme is located in), run:
@@ -234,7 +234,9 @@ To update rust toolchain
 
 ### Build
 
-After setting up rust and cargo, to create a debug build run:
+The default Cargo workspace member is the `ormatex` library. From the repository
+root, `cargo build` and `cargo test` use only this crate, even with
+`--all-features`. To create a debug build run:
 
     cargo build
 
@@ -248,16 +250,24 @@ For an optimized build run:
 
 ### Build ORMATEX Python Bindings
 
-To use the rust-based ORMATEX integrators from a python interface, build the python-rust bindings with:
+The `ormatex-rspy` workspace member in `bindings/python/` exposes the Rust
+integrators as `ormatex_py.ormatex`. To use methods such as `epi3_rs`, run
+these commands from the repository root in an activated Python environment:
 
-    pip install maturin
-    maturin develop --release --features python
+    pip install -e ".[plot,fem,diffrax,rust]"
+    maturin develop --release
 
-Ensure to use the `--release` flag for an optimized build.  Forgetting this flag will build in debug mode and will result in significantly degraded performance.
+The `rust` extra installs maturin. Run `maturin develop --release` again after
+changing Rust code. Maturin selects the bindings crate through `pyproject.toml`
+and builds the local `ormatex` library automatically. Use `--release` for
+optimized numerical kernels.
+
+Use `cargo build --release -p ormatex-rspy` to compile the extension without
+installing it, or `cargo build --workspace --release` to build both members.
 
 ### Python-Rust Examples
 
-After running the above `maturin develop --release --features python` command from the directory containing this `README.md` file (the root ORMATEX project directory), the following example can be run:
+After installing the bindings, run the following example:
 
     cd examples
     python ex_ormatex_rspy.py
@@ -282,6 +292,23 @@ Expected result from the Bateman system in the second example integrated with EX
 To build the rust docs locally and view them in a web browser run:
 
     cargo doc --no-deps --open
+
+### Packaging
+
+Only the `ormatex` crate is published to crates.io. To inspect and verify the
+Rust package before publishing, run:
+
+    cargo package -p ormatex --list
+    cargo publish -p ormatex --dry-run
+
+The private `ormatex-rspy` crate is distributed as part of `ormatex_py` wheels
+on PyPI. Build a wheel for the active Python interpreter from the repository root:
+
+    maturin build --release -i python
+
+The wheel in `target/wheels/` contains the Python package and the native
+extension. A compatible wheel can be installed without a Rust toolchain.
+`pip install .` uses setuptools for a Python-only build.
 
 Authors
 ========

@@ -10,12 +10,12 @@ To obtain the latest development version of ORMATEX, clone the repo with:
 
     git clone https://github.com/ORNL/ORMATEX.git
 
-For a local development install, run:
+For a local Python/JAX development install without a Rust toolchain, run:
 
 .. code::
 
     cd ORMATEX
-    pip install -e .[plot,fem,diffrax]
+    pip install -e ".[plot,fem,diffrax]"
 
 After running the above, the python unit tests can be executed.
 From the project base directory (the directory this readme is located in), run:
@@ -35,20 +35,26 @@ Then install the rust toolchain:
 
     rustup toolchain install stable
 
-After setting up rust and cargo, for an optimized build run:
+The default Cargo workspace member is the Rust library, ``ormatex``.
+To build just the optimized library from the repository root, run:
 
 .. code::
 
     cargo build --release
 
-To use the rust-based ORMATEX integrators from a python interface, build the python-rust bindings with:
+To use Rust integrators from Python, run the following in an activated Python
+environment from the repository root. Maturin builds the separate
+``ormatex-rspy`` crate in ``bindings/python/`` and its local ``ormatex``
+dependency, so a separate ``cargo build`` is optional.
 
 .. code::
 
-    pip install maturin
-    maturin develop --release --features python
+    pip install -e ".[plot,fem,diffrax,rust]"
+    maturin develop --release
 
-Ensure to use the ``--release`` flag for an optimized build.  Forgetting this flag will build in debug mode and will result in significantly degraded performance.
+This installs the extension as ``ormatex_py.ormatex`` and enables methods such
+as ``epi3_rs``. Rerun ``maturin develop --release`` after changing Rust code.
+Use ``--release`` for optimized numerical kernels.
 
 
 Quick Start

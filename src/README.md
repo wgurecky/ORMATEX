@@ -23,10 +23,9 @@ dy/dt = f(t, y),    y(t0) = y0
 together with classic explicit and implicit Runge-Kutta and BDF integrators for
 comparison. The linear algebra is built on [faer](https://docs.rs/faer/latest/faer/).
 
-ORMATEX is a mixed Rust and Python package. The Rust integrators are also
-available from Python through the `ormatex_rspy` module (cargo feature `python`,
-enabled by default). The Python interface, which additionally offers JAX based
-integrators, is described in the
+The `ormatex` crate builds without Python. A separate workspace crate,
+`ormatex-rspy`, exposes the Rust integrators to Python as `ormatex_py.ormatex`.
+The Python interface, which also offers JAX-based integrators, is described in the
 [project README](https://github.com/ORNL/ORMATEX#readme).
 
 Full API documentation, with rendered math, is on

@@ -31,8 +31,8 @@
 //!
 //! Each builder validates its options in `build()` and reports problems as an
 //! [`IntegratorBuildError`] instead of panicking. Method names can be parsed from
-//! strings with `FromStr` (case insensitive), which is used by the python
-//! bindings in `ormatex_rspy`.
+//! strings with `FromStr` (case insensitive), which is used by the Python
+//! bindings in the `ormatex-rspy` workspace crate.
 //!
 //! # References
 //!

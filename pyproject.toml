@@ -1,7 +1,6 @@
 [build-system]
-requires = ["setuptools >= 64", "maturin>=1.0,<2.0"]
+requires = ["setuptools >= 77"]
 build-backend = "setuptools.build_meta"
-# build-backend = "maturin"
 
 [project]
 name = "ormatex_py"
@@ -30,16 +29,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-rust = ["maturin"]
+rust = ["maturin>=1.0,<2.0"]
 plot = ["matplotlib"]
 fem = ["scikit-fem"]
 diffrax = ["diffrax", "optimistix", "lineax"]
 
 [tool.setuptools]
-packages = ["ormatex_py", "ormatex_py.pfd_library"]
+packages = ["ormatex_py", "ormatex_py.pfd_library", "ormatex_py.progression"]
 
 [tool.setuptools.package-data]
 "ormatex_py.pfd_library" = ["*.json"]
 
 [tool.maturin]
+manifest-path = "bindings/python/Cargo.toml"
 module-name = "ormatex_py.ormatex"
+python-source = "."
+bindings = "pyo3"
+exclude = ["ormatex_py/**/*.log", "ormatex_py/**/*.png"]

@@ -1,0 +1,23 @@
+[package]
+name = "ormatex-rspy"
+version = "0.0.1"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Python bindings for the ORMATEX Rust library"
+
+[lib]
+name = "ormatex_rspy"
+crate-type = ["cdylib"]
+
+[dependencies]
+ormatex_core = { package = "ormatex", path = "../.." }
+faer.workspace = true
+flexi_logger.workspace = true
+pyo3 = { version = "0.29", features = ["extension-module"] }
+numpy = "0.29"
+
+[dependencies.faer-ext]
+git = "https://github.com/wgurecky/faer-ext"
+rev = "a12dad4c02237497a59ef3c571de838a1da4e6ee"
+features = ["ndarray", "numpy"]

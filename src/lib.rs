@@ -21,10 +21,9 @@
 //! together with classic explicit and implicit Runge-Kutta and BDF integrators
 //! for comparison. The linear algebra is built on [`faer`](https://docs.rs/faer/latest/faer/).
 //!
-//! ORMATEX is a mixed Rust and Python package. The Rust integrators are also
-//! available from Python through the `ormatex_rspy` module (cargo feature
-//! `python`, enabled by default); see the project `README.md` for the Python
-//! interface, which additionally offers JAX based integrators.
+//! The separate `ormatex-rspy` workspace crate exposes the Rust integrators to
+//! Python as `ormatex_py.ormatex`. See the [project README](https://github.com/ORNL/ORMATEX#readme)
+//! for the Python interface, which also offers JAX-based integrators.
 //!
 //! ## Matrix exponential and phi-function evaluators
 //!
@@ -199,6 +198,3 @@ pub mod matexp_dense;
 // for testing only
 pub mod ode_utils;
 pub mod test_common;
-
-#[cfg(feature = "python")]
-pub mod ormatex_rspy;
