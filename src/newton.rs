@@ -29,6 +29,7 @@ use crate::linear_solver::{
     LinearSystem, PreconditionerProvider,
 };
 use crate::ode_sys::{OdeSys, Shift, ShiftedLinOp, StepError};
+use crate::perflog;
 use faer::prelude::*;
 
 /// Parameters for residual-based backtracking along a Newton direction.
@@ -169,6 +170,7 @@ impl<'a> NewtonSolver<'a> {
         rhs: MatRef<'_, f64>,
         mut solution: MatMut<'_, f64>,
     ) -> Result<LinearSolveStats, StepError> {
+        perflog!("newton.solve_linear");
         lin_sys.validate_shape(rhs, solution.as_ref())?;
         solution.fill(0.0);
         let stats = self
