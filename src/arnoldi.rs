@@ -32,6 +32,7 @@
 //!
 //! * Saad, Y. "Analysis of some Krylov subspace approximations to the matrix
 //!   exponential operator", SIAM J. Numer. Anal. 29(1) (1992) 209-228.
+use crate::perflog;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
@@ -154,6 +155,7 @@ fn arnoldi_inner_lop<T>(
 where
     T: RealField + Float,
 {
+    perflog!("arnoldi.inner_lop");
     let store_next = k + 1 < n || extended;
     if k + 1 < qs.ncols() {
         // Split to borrow the basis and output column without aliasing.

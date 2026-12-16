@@ -250,7 +250,6 @@ where
 ///   insensitive), for example `rk4`, `bdf2`, `cn`, `sdirk33`, `epi3`, `exprb3`
 /// * `osteps` - output every `osteps` steps (1); must be greater than 0
 /// * `logging` - write a log file with `init_logger` (False)
-/// * `print_stats` - print an implicit or exponential solver summary at the end (False)
 /// * `lin_solver` - implicit linear solver: `gmres` (default) or `bicgstab`
 /// * `tol_lin_abs` - absolute linear residual tolerance (0.0)
 /// * `tol_lin_rel` - linear tolerance relative to the RHS norm (1e-8).
@@ -462,9 +461,6 @@ fn integrate_wrapper_rs<'py>(
             .step(sys, dt)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         solver.accept_step(y_new);
-    }
-    if get_val_or_default(py, &kd_hash, "print_stats".into(), false) {
-        solver.print_solver_stats();
     }
     let _y = solver.state();
     let _t = solver.time();

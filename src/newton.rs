@@ -29,9 +29,7 @@ use crate::linear_solver::{
     LinearSystem, PreconditionerProvider,
 };
 use crate::ode_sys::{OdeSys, Shift, ShiftedLinOp, StepError};
-use crate::solver_stats::ImplicitSolverStats;
 use faer::prelude::*;
-use std::time::Instant;
 
 /// Parameters for residual-based backtracking along a Newton direction.
 #[derive(Clone, Copy, Debug)]
@@ -130,7 +128,6 @@ fn newton_error(error_code: usize, msg: impl Into<String>) -> StepError {
 pub struct NewtonSolver<'a> {
     options: NewtonOptions,
     linear_solver: Box<dyn LinearSolver<'a> + 'a>,
-    pub(crate) stats: ImplicitSolverStats,
 }
 
 impl<'a> NewtonSolver<'a> {
@@ -139,7 +136,6 @@ impl<'a> NewtonSolver<'a> {
         Self {
             options,
             linear_solver: Box::<GmresSolver>::default(),
-            stats: ImplicitSolverStats::default(),
         }
     }
 
@@ -167,16 +163,6 @@ impl<'a> NewtonSolver<'a> {
         self.linear_solver.reset();
     }
 
-    /// Snapshot of all work, including failed attempts, since the last statistics reset.
-    pub fn solver_stats(&self) -> ImplicitSolverStats {
-        self.stats
-    }
-
-    /// Clear counters and timers, preserving solver configuration and caches.
-    pub fn reset_solver_stats(&mut self) {
-        self.stats = ImplicitSolverStats::default();
-    }
-
     pub(crate) fn solve_linear(
         &mut self,
         lin_sys: LinearSystem<'_>,
@@ -185,19 +171,10 @@ impl<'a> NewtonSolver<'a> {
     ) -> Result<LinearSolveStats, StepError> {
         lin_sys.validate_shape(rhs, solution.as_ref())?;
         solution.fill(0.0);
-        self.stats.linear_solves += 1;
-        self.stats.mass_solves += usize::from(lin_sys.kind == LinearSolveKind::Mass);
-        self.stats.preconditioner_requests += usize::from(self.linear_solver.has_precond());
-        let clock = Instant::now();
-        let result =
-            self.linear_solver
-                .solve(lin_sys, rhs, solution.as_mut(), &self.options.linear);
-        self.stats.linear_solve_time += clock.elapsed();
-        let stats = result.inspect_err(|_| self.stats.linear_failures += 1)?;
-        self.stats.linear_iterations += stats.iterations;
-        self.stats.operator_products += stats.operator_products;
+        let stats = self
+            .linear_solver
+            .solve(lin_sys, rhs, solution.as_mut(), &self.options.linear)?;
         if !stats.residual_norm.is_finite() || !solution.as_ref().is_all_finite() {
-            self.stats.linear_failures += 1;
             return Err(newton_error(
                 NONFINITE_VALUE,
                 "non-finite linear solve result",
@@ -205,7 +182,6 @@ impl<'a> NewtonSolver<'a> {
         }
         let target = self.options.linear.target(rhs.norm_l2());
         if stats.residual_norm < 0.0 || stats.residual_norm > target {
-            self.stats.linear_failures += 1;
             return Err(newton_error(
                 LINEAR_FAILURE,
                 format!(
@@ -282,9 +258,7 @@ impl<'a> NewtonSolver<'a> {
             ));
         }
 
-        self.stats.nonlinear_solves += 1;
-        let evaluate = |x: MatRef<'_, f64>, stats: &mut ImplicitSolverStats| {
-            stats.residual_evaluations += 1;
+        let evaluate = |x: MatRef<'_, f64>| {
             let residual = gf(t, x);
             if residual.nrows() != x.nrows() || residual.ncols() != x.ncols() {
                 return Err(newton_error(
@@ -296,7 +270,7 @@ impl<'a> NewtonSolver<'a> {
         };
 
         let mut x = x0.to_owned();
-        let mut residual = evaluate(x.as_ref(), &mut self.stats)?;
+        let mut residual = evaluate(x.as_ref())?;
         let mut residual_norm = residual.norm_l2();
         if !residual_norm.is_finite() {
             return Err(newton_error(
@@ -314,10 +288,8 @@ impl<'a> NewtonSolver<'a> {
 
         let mut a = Mat::zeros(x.nrows(), 1);
         for iteration in 1..=options.max_iters {
-            self.stats.newton_iterations += 1;
             let stats = {
                 let w_op = make_w_op(t, x.as_ref());
-                self.stats.jacobian_evaluations += 1;
                 let lin_sys = LinearSystem {
                     w_op: &w_op,
                     t,
@@ -345,7 +317,7 @@ impl<'a> NewtonSolver<'a> {
                     ));
                 }
                 if trial.as_ref().is_all_finite() {
-                    let trial_residual = evaluate(trial.as_ref(), &mut self.stats)?;
+                    let trial_residual = evaluate(trial.as_ref())?;
                     let trial_norm = trial_residual.norm_l2();
                     let acceptable = options.line_search.is_none_or(|search| {
                         trial_norm < residual_norm
@@ -375,7 +347,6 @@ impl<'a> NewtonSolver<'a> {
                 }
                 alpha *= search.reduction_factor;
                 backtracks += 1;
-                self.stats.backtracks += 1;
             };
 
             let mut step_norm = 0.0_f64;
@@ -524,12 +495,6 @@ mod tests {
         let mut solver = NewtonSolver::new(options)
             .with_lin_solver(GmresSolver::default().with_precond(preconditioner));
         let solution = solver.solve(0.0, x0.as_ref(), residual, jac).unwrap();
-        let stats = solver.solver_stats();
-        assert_eq!(stats.nonlinear_solves, 1);
-        assert_eq!(stats.backtracks, invalid_trials.get());
-        assert_eq!(stats.residual_evaluations, residual_calls.get());
-        assert_eq!(stats.jacobian_evaluations, linearizations.get());
-        assert_eq!(stats.preconditioner_requests, preconditioners.get());
         assert!((solution[(0, 0)].sqrt() - 1.0).abs() <= options.residual_atol);
         assert_eq!(invalid_trials.get(), 1);
         assert_eq!(preconditioners.get(), linearizations.get());

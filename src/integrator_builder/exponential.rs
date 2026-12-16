@@ -1008,7 +1008,7 @@ impl ExponentialIntegratorBuilder {
     ///
     /// # Returns
     ///
-    /// A [`BuiltExponentialIntegrator`] with access to `solver_stats()`: a boxed
+    /// A [`BuiltExponentialIntegrator`]: a boxed
     /// [`crate::ode_exprb::ExprbIntegrator`] for `Exprb3`, or a boxed
     /// [`crate::ode_epirk::EpirkIntegrator`] for `Epi2`, `Exprb2` and `Epi3`,
     /// using the selected evaluator.
@@ -1086,9 +1086,6 @@ mod tests {
             let step = solver.step(&sys, 0.01).unwrap();
             solver.accept_step(step);
             assert_eq!(solver.time(), 0.01);
-            // Builder defaults include the extra RHS call for the time derivative.
-            let stats = solver.solver_stats();
-            assert_eq!(stats.rhs_evaluations, if method == ExponentialMethod::Exprb3 { 3 } else { 2 });
         }
 
         for evaluator in [

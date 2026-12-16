@@ -45,6 +45,7 @@ use crate::arnoldi::{arnoldi_lop, arnoldi_lop_restarted};
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use crate::ode_sys::DynRefExtendedLinOp;
 use crate::mat_utils::scaled_mm;
+use crate::{perfcount, perflog};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use faer::Par;
@@ -60,8 +61,6 @@ use std::collections::HashMap;
 /// matrix. The adaptive evaluation updates the current Krylov dimension, so it
 /// persists between calls.
 pub struct KrylovExpm {
-    /// Arnoldi steps completed across adaptive phi actions and substeps.
-    operator_products: usize,
     /// dense matrix exponential and phi function evaluator
     expmv: Box<dyn DensePhikvEvaluator>,
     /// current krylov dim
@@ -123,7 +122,6 @@ impl KrylovExpm {
         assert!(krylov_dim_max > 0);
         assert!(m <= krylov_dim_max);
         Self {
-            operator_products: 0,
             expmv,
             m: min(m, krylov_dim_max),
             krylov_dim_max: krylov_dim_max,
@@ -277,7 +275,7 @@ impl KrylovExpm {
     ///
     /// This method mutates the stored Krylov dimension and work storage. With
     /// verbosity on (see [`KrylovExpm::set_verbosity`]) it prints a summary
-    /// (convergence, dimension, error estimate and timing) to stdout.
+    /// (convergence, dimension and error estimate) to stdout.
     ///
     /// The product is not substepped; see [`KrylovExpm::apply_phik_linop`] for
     /// the substepped evaluation.
@@ -299,7 +297,7 @@ impl KrylovExpm {
         v0: MatRef<f64>,
         k: usize,
     ) -> Mat<f64> {
-        let clock = std::time::Instant::now();
+        perflog!("krylov.adaptive");
         log::info!("=== Adaptive KrylovExpm");
         if self.verbose {
             println!("=== Adaptive KrylovExpm");
@@ -343,7 +341,6 @@ impl KrylovExpm {
             self.m,
             self.iom,
         );
-        self.operator_products += breakdown_m;
         let mut qs_initialized = breakdown_m + 1;
 
         const BUFFER_M: usize = 2;
@@ -368,8 +365,11 @@ impl KrylovExpm {
             let q = self.qs.get(0..v0_dim, 0..h_dim + 1);
 
             // compute matexp hessenberg and multiply by e1: expm(Hm)*e1
-            let phi_h = self.expmv.apply_phi_k_e1(h.as_ref(), 1.0, k, self.dense_par);
-            res = scaled_mm(beta, q.as_ref(), phi_h.as_ref(), faer::get_global_parallelism());
+            let phi_h = perflog!("krylov.dense_expmv", {
+                let phi_h = self.expmv.apply_phi_k_e1(h.as_ref(), 1.0, k, self.dense_par);
+                res = scaled_mm(beta, q.as_ref(), phi_h.as_ref(), faer::get_global_parallelism());
+                phi_h
+            });
 
             // compute error estimate
             let last_m = phi_h.nrows() - 1;
@@ -415,6 +415,7 @@ impl KrylovExpm {
                 };
                 let dim_inc = min(self.krylov_dim_inc, max_increment);
                 if dim_inc > 0 {
+                    perfcount!("krylov.extension_attempts");
                     // Preserve the original requested restart index, but never
                     // pass a stale seed or gap to an operator in reused storage.
                     if qs_initialized < self.m + 1 {
@@ -432,8 +433,6 @@ impl KrylovExpm {
                         dim_inc,
                         self.iom,
                     );
-                    // Restarted Arnoldi returns the end index, not the increment.
-                    self.operator_products += bd_n - self.m;
                     qs_initialized = bd_n + 1;
                     breakdown_m = bd_n;
                     breakdown_flag = bd;
@@ -455,7 +454,6 @@ impl KrylovExpm {
                 "converged: {converged}, m: {}, err_est: {:0.6e}",
                 self.m, err_est_p
             );
-            println!("Krylov expmv time (s): {}", clock.elapsed().as_secs_f64());
         }
         // remember the dimension for the next call of this kind
         self.m_by_call.insert(call_key, self.m);
@@ -538,8 +536,10 @@ impl KrylovExpm {
         v0: MatRef<f64>,
         k: usize,
     ) -> Mat<f64> {
+        perflog!("krylov.apply_phik_linop_fixed");
         let (q, h, _b) = arnoldi_lop(a_lo, 1.0, v0.as_ref(), self.m, self.iom);
         let beta = v0.norm_l2();
+
         let phi_v = self.expmv.apply_phi_k_e1(h.as_ref(), dt, k, self.dense_par);
         return scaled_mm(beta, q.as_ref(), phi_v.as_ref(), faer::get_global_parallelism());
     }
@@ -628,10 +628,6 @@ impl KrylovExpm {
 }
 
 impl LinOpPhikvEvaluator for KrylovExpm {
-    fn operator_products(&self) -> usize {
-        self.operator_products
-    }
-
     fn apply_phi_k_v(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
@@ -640,6 +636,7 @@ impl LinOpPhikvEvaluator for KrylovExpm {
         ks: &[usize],
         _par: Par,
     ) -> Mat<f64> {
+        perflog!("krylov.apply_phi_k_v");
         ext_a_dt.assert_orders(ks);
         self.apply_linop_ext(ext_a_dt, tau, vb)
     }
@@ -652,6 +649,7 @@ impl LinOpPhikvEvaluator for KrylovExpm {
         k: usize,
         _par: Par,
     ) -> Mat<f64> {
+        perflog!("krylov.apply_phi_k");
         self.apply_phik_linop(a_dt, tau, v, k)
     }
 }

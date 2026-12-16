@@ -56,8 +56,7 @@
 //! Configure implicit linear solves with
 //! [`integrator_builder::ImplicitIntegratorBuilder::with_lin_solver`] and
 //! [`integrator_builder::ImplicitIntegratorBuilder::with_precond`]. Both components
-//! may borrow discretization data. Implicit and exponential steppers expose
-//! [`solver_stats`] snapshots with `solver.solver_stats().print()`.
+//! may borrow discretization data.
 //!
 //! ## Example: dense matrix exponential
 //!
@@ -117,7 +116,6 @@
 //!     let step = integrator.step(&sys, dt).unwrap();
 //!     integrator.accept_step(step);
 //! }
-//! integrator.solver_stats().print();
 //!
 //! // exact solution at t = 1: y0 = e^-1, y1 = e^-1 - e^-2
 //! let y = integrator.state();
@@ -184,7 +182,6 @@ pub mod ode_implicit;
 pub mod ode_rk;
 pub mod ode_sys;
 pub mod ode_traits;
-pub mod solver_stats;
 pub mod integrator_builder;
 pub mod ode_step_controller;
 pub mod tableau_implicit;

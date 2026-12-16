@@ -77,8 +77,8 @@
 use crate::linear_solver::{LinearSolveKind, LinearSolver, LinearSystem, PreconditionerProvider};
 use crate::newton::{NewtonOptions, NewtonSolver};
 use crate::ode_sys::*;
+use crate::perflog;
 use crate::ode_traits::IntegrateSys;
-pub use crate::solver_stats::ImplicitSolverStats;
 use crate::tableau_implicit::ImplicitBT;
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
@@ -87,14 +87,11 @@ use std::collections::VecDeque;
 /// Linear solver configuration for DIRK and BDF, including steppers returned
 /// by [`crate::integrator_builder::ImplicitIntegratorBuilder::build`].
 /// `'a` is the lifetime of borrowed solver data, e.g. a discretization. Changes
-/// preserve accepted state, BDF history and statistics. Call `reset_ic` when
+/// preserve accepted state and BDF history. Call `reset_ic` when
 /// switching problems and replace any provider tied to the old discretization.
 pub trait IntegrateImplicitSys<'a>: IntegrateSys {
     /// Access the solver shared by all stages and time steps.
     fn newton_solver(&mut self) -> &mut NewtonSolver<'a>;
-
-    /// Snapshot of work since construction or the last statistics reset.
-    fn solver_stats(&self) -> ImplicitSolverStats;
 
     /// Replace the current linear solver and its caches.
     fn set_lin_solver(&mut self, solver: Box<dyn LinearSolver<'a> + 'a>) {
@@ -309,9 +306,6 @@ impl<'a> DirkIntegrator<'a> {
 }
 
 impl<'a> IntegrateImplicitSys<'a> for DirkIntegrator<'a> {
-    fn solver_stats(&self) -> ImplicitSolverStats {
-        self.newton.solver_stats()
-    }
     fn newton_solver(&mut self) -> &mut NewtonSolver<'a> {
         &mut self.newton
     }
@@ -321,25 +315,13 @@ impl IntegrateSys for DirkIntegrator<'_> {
     type TimeType = f64;
     type SysStateType = Mat<f64>;
 
-    fn print_solver_stats(&self) {
-        self.newton.solver_stats().print();
-    }
-
-    fn reset_solver_stats(&mut self) {
-        self.newton.reset_solver_stats();
-    }
-
     fn step(
         &mut self,
         sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError> {
-        let clock = std::time::Instant::now();
-        let res = dirk_step(sys, self.t, self.y.as_ref(), dt, &self.bt, &mut self.newton);
-        self.newton.stats.step_attempts += 1;
-        self.newton.stats.failed_steps += usize::from(res.is_err());
-        self.newton.stats.step_time += clock.elapsed();
-        res
+        perflog!("ode_implicit.dirk.step");
+        dirk_step(sys, self.t, self.y.as_ref(), dt, &self.bt, &mut self.newton)
     }
 
     fn time(&self) -> Self::TimeType {
@@ -351,7 +333,6 @@ impl IntegrateSys for DirkIntegrator<'_> {
     }
 
     fn accept_step(&mut self, s: StepResult<Self::TimeType, Self::SysStateType>) {
-        self.newton.stats.accepted_steps += 1;
         self.t = s.t;
         self.y = s.y;
     }
@@ -460,9 +441,6 @@ impl<'a> BdfIntegrator<'a> {
 }
 
 impl<'a> IntegrateImplicitSys<'a> for BdfIntegrator<'a> {
-    fn solver_stats(&self) -> ImplicitSolverStats {
-        self.newton.solver_stats()
-    }
     fn newton_solver(&mut self) -> &mut NewtonSolver<'a> {
         &mut self.newton
     }
@@ -472,21 +450,13 @@ impl IntegrateSys for BdfIntegrator<'_> {
     type TimeType = f64;
     type SysStateType = Mat<f64>;
 
-    fn print_solver_stats(&self) {
-        self.newton.solver_stats().print();
-    }
-
-    fn reset_solver_stats(&mut self) {
-        self.newton.reset_solver_stats();
-    }
-
     fn step(
         &mut self,
         sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError> {
-        let clock = std::time::Instant::now();
-        let res = match self.order {
+        perflog!("ode_implicit.bdf.step");
+        match self.order {
             1 => self.step_order_1(sys, dt),
             2 => {
                 if self.y_hist.len() >= 2 {
@@ -497,11 +467,7 @@ impl IntegrateSys for BdfIntegrator<'_> {
                 }
             }
             _ => panic!("BdfIntegrator: unsupported order {}", self.order),
-        };
-        self.newton.stats.step_attempts += 1;
-        self.newton.stats.failed_steps += usize::from(res.is_err());
-        self.newton.stats.step_time += clock.elapsed();
-        res
+        }
     }
 
     fn time(&self) -> Self::TimeType {
@@ -513,7 +479,6 @@ impl IntegrateSys for BdfIntegrator<'_> {
     }
 
     fn accept_step(&mut self, s: StepResult<Self::TimeType, Self::SysStateType>) {
-        self.newton.stats.accepted_steps += 1;
         self.t = s.t;
         self.y_hist.push_front(s.y);
         if self.y_hist.len() > self.order {
@@ -789,30 +754,6 @@ mod test_implicit {
             LinearSolveKind::Newton { iteration: 1 }
         );
         assert_eq!(builds.get(), 2);
-
-        let stats = solver.solver_stats();
-        assert_eq!(
-            (
-                stats.step_attempts,
-                stats.accepted_steps,
-                stats.failed_steps
-            ),
-            (2, 0, 1)
-        );
-        assert_eq!(
-            (
-                stats.linear_solves,
-                stats.mass_solves,
-                stats.linear_failures
-            ),
-            (3, 2, 1)
-        );
-        assert_eq!((stats.nonlinear_solves, stats.newton_iterations), (1, 1));
-        assert_eq!(stats.preconditioner_requests, 2);
-        assert_eq!(stats.linear_iterations, 2);
-        // Both successful solves converge after the first BiCGSTAB half-step.
-        assert_eq!(stats.operator_products, 4);
-        assert!(stats.step_time >= stats.linear_solve_time);
 
         // With zero initial data only the explicit mass solve runs. Repeating
         // it after reset must rebuild even though its shift is unchanged.

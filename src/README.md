@@ -205,29 +205,36 @@ For a mass-normalized RHS `-M^-1 F`, use the diagonal of `-M^-1 F_y` and the
 identity shift. The [borrowed provider test](../tests/test_solver_configuration.rs)
 shows a complete example, including BDF2's change of shift after startup.
 
-### Runtime statistics
+## Optional performance profiling
 
-Implicit and exponential builders return steppers with typed `solver_stats()`
-snapshots. On concrete types import `IntegrateImplicitSys` or `IntegrateExponentialSys`.
+Enable `perflog` to collect wall times and event counts without starting a file
+logger. For example, `cargo run --release --features perflog --example ex_sys_1`
+prints a summary after integration. Without this feature, instrumentation compiles
+away and `perflog_snapshot()` returns an empty vector.
 
 ```rust
-let stats = solver.solver_stats();
-stats.print();                  // also available as format!("{stats}")
-solver.reset_solver_stats();    // keep the state, history and cached factors
+use ormatex::{perflog, perfcount};
+use ormatex::logger::{reset_perflog, print_perflog};
+
+reset_perflog();
+{
+    perflog!("integration"); // time until this scope exits
+    for _ in 0..nsteps {
+        let step = perflog!("ode.step", solver.step(&sys, dt))?;
+        solver.accept_step(step);
+        perfcount!("accepted_steps");
+    }
+}
+print_perflog();
 ```
 
-`ImplicitSolverStats` records Newton, residual, linear solver, preconditioner and
-mass-solve work. A setup request can reuse cached factors. Iterations and W-vector
-products come from `LinearSolveStats`; failures without statistics add neither.
-`ExponentialSolverStats` records direct RHS and Jacobian evaluations,
-Jacobian-vector products from evaluator iteration counts and nonlinear remainders, and
-top-level phi actions. Both include wall time and distinguish attempts, accepted
-steps and step errors. Discarded proposals still count as work. `reset_ic` resets
-the trajectory and solver caches; only `reset_solver_stats` clears the counters.
-
-For a shared stepping loop, store `BuiltIntegrator<'a>` and call
-`print_solver_stats()` or `reset_solver_stats()` through the common interface.
-The Python wrapper accepts `print_stats=True` for an end-of-run summary.
+Use `perflog!("leja.iteration", count = 2)` to time a conjugate pair once and
+count two polynomial terms. The average is total elapsed time per term.
+Use `perfcount!("iterations", n)` to count events without timing them. Use constant string
+labels; matching timers and matching counters aggregate across threads and call
+sites. Times include nested work, so rows should not be summed. For consistent
+results, read `ormatex::logger::perflog_snapshot()` or reset between runs after
+all workers have finished.
 
 ## References
 

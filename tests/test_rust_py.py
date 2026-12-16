@@ -25,7 +25,7 @@ except ImportError:
     {"lin_solver": "gmres", "tol_lin_abs": 1e-10, "tol_lin_rel": 0.0},
     {"lin_solver": "BiCGSTAB", "tol_lin_abs": 0.0, "tol_lin_rel": 1e-10},
 ])
-def test_implicit_rs_linear_solve(method, nsteps, scale, solver_options, capfd):
+def test_implicit_rs_linear_solve(method, nsteps, scale, solver_options):
     """Exercise the square Python Jacobian through both implicit steppers."""
     class Decay:
         def frhs(self, t, x):
@@ -42,12 +42,9 @@ def test_implicit_rs_linear_solve(method, nsteps, scale, solver_options, capfd):
 
     x = np.array([[1.0], [2.0]])
     states, times = integrate_wrapper_rs(PySysWrapped(Decay()), x, 0.0, 0.25, nsteps,
-                                        method=method, print_stats=True, **solver_options)
+                                        method=method, **solver_options)
     assert times[-1] == 0.25 * nsteps
     np.testing.assert_allclose(states[-1], scale * x)
-    summary = capfd.readouterr().out
-    assert "Implicit solver statistics" in summary
-    assert f"{nsteps} attempted, {nsteps} accepted, 0 failed" in summary
 
 
 @pytest.mark.skipif(not HAS_ORMATEX_RUST, reason="rust ormatex bindings not built")

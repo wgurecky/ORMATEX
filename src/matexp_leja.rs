@@ -64,6 +64,7 @@ use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::DynRefExtendedLinOp;
 use crate::matexp_operator::taylor::taylor_prefix;
 use crate::matexp_operator::krylov::krylov_poly_expmv;
+use crate::perflog;
 
 /// Pre-generated real Leja points from file, on the interval $[-2, 2]$.
 const LEJA_REAL_CSV: &str = std::include_str!("leja_points_real");
@@ -1085,8 +1086,6 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
 ///   transpose-free action of linear combinations of phi-functions from
 ///   exponential integrators", J. Comput. Appl. Math. 423 (2023) 114973.
 pub struct LejaPhiEval {
-    /// Polynomial and Taylor-prefix products, excluding spectrum estimation.
-    operator_products: usize,
     /// the leja points
     leja_x: LejaPoints,
     /// the base leja points
@@ -1113,6 +1112,8 @@ pub struct LejaPhiEval {
     prepared_reuse: bool,
     /// Scale used to prepare the spectrum and Krylov data.
     prepared_tau: Option<f64>,
+    /// verbosity
+    verbose: bool,
 }
 
 /// Leja point phi function evaluator
@@ -1143,7 +1144,6 @@ impl LejaPhiEval {
         leja_ellipse_adapter: Box<dyn GetSpectrumBounds>,
     ) -> Self {
         Self {
-            operator_products: 0,
             m: m,
             leja_x: leja_x.clone(),
             leja_base: leja_x,
@@ -1157,7 +1157,17 @@ impl LejaPhiEval {
             tay_prefix: None,
             prepared_reuse: false,
             prepared_tau: None,
+            verbose: false,
         }
+    }
+
+    /// Sets extra verbosity for additional stdout output.
+    ///
+    /// # Arguments
+    ///
+    /// * `verbose` - if true, the adaptive method prints error estimates
+    pub fn set_verbosity(&mut self, verbose: bool) {
+        self.verbose = verbose;
     }
 
     /// The Real leja point method (ReLPM) method of
@@ -1194,7 +1204,7 @@ impl LejaPhiEval {
         _use_krylov: bool,
     ) -> (bool, usize) {
         log::info!("=== ReLPM, shift: {:0.6e}, scale: {:0.6e}", shift, scale);
-        let clock = std::time::Instant::now();
+        perflog!("leja.real_expmv");
         let mut iter: usize = 0;
         let norm_u: f64 = u.norm_l2();
         let mut err_est: f64 = 2. * norm_u;
@@ -1216,6 +1226,7 @@ impl LejaPhiEval {
             if converged {
                 break;
             }
+            perflog!("leja.iteration");
             ext_a_lo.apply(av.as_mut(), vm.as_ref(), par, MemStack::new(&mut mem_buf));
             vm = (tau * av.as_ref() - leja_x_sc[i - 1] * vm) / scale;
             // leja polynomial update
@@ -1237,7 +1248,6 @@ impl LejaPhiEval {
                 break;
             }
         }
-        println!("ReLPM time (s): {}", clock.elapsed().as_secs_f64());
         (converged, iter)
     }
 
@@ -1266,7 +1276,7 @@ impl LejaPhiEval {
         m: usize,
     ) -> (bool, usize, Mat<f64>) {
         log::info!("=== TS, shift: {:0.6e}", _shift);
-        let clock = std::time::Instant::now();
+        perflog!("leja.taylor_expmv");
         let mut iter: usize = 0;
         let norm_u: f64 = u.norm_l2();
         let mut err_est = 2.0 * norm_u;
@@ -1305,7 +1315,6 @@ impl LejaPhiEval {
                 err_est
             );
         }
-        println!("TS time (s): {}", clock.elapsed().as_secs_f64());
         (converged, iter, vm)
     }
 
@@ -1337,7 +1346,6 @@ impl LejaPhiEval {
         prefix: Option<(usize, Mat<f64>, Mat<f64>)>,
         use_krylov: bool,
     ) -> (bool, usize) {
-        let clock = std::time::Instant::now();
         log::info!("=== CLaPM, shift: {:0.6e}, scale: {:0.6e}", shift, scale);
         // assert!(scale >= 0.0);
         let mut iter: usize = 0;
@@ -1352,6 +1360,7 @@ impl LejaPhiEval {
             return self.real_leja_expmv(pm, ext_a_lo, tau, u, shift, scale, coeffs, false);
         }
 
+        perflog!("leja.complex_expmv");
         // shift and scale leja points to align to the spectrum parameters
         let (leja_x_sc_re, leja_x_sc_im) = self.leja_x.leja_sc(shift, scale);
 
@@ -1415,6 +1424,7 @@ impl LejaPhiEval {
             if converged {
                 break;
             }
+            perflog!("leja.iteration");
             ext_a_lo.apply(av.as_mut(), vm.as_ref(), par, MemStack::new(&mut mem_buf));
             // leja polynomial update
             // vm = (tau * av.as_ref() - leja_x_sc_re[i-1]*vm) / scale;
@@ -1444,6 +1454,7 @@ impl LejaPhiEval {
             if converged {
                 break;
             }
+            perflog!("leja.iteration", count = 2);
             ext_a_lo.apply(av.as_mut(), vm.as_ref(), par, MemStack::new(&mut mem_buf));
 
             let z_re_inv = leja_x_sc_re[i - 1] * inv_scale;
@@ -1495,7 +1506,6 @@ impl LejaPhiEval {
             }
         }
 
-        println!("CLaPM time (s): {}", clock.elapsed().as_secs_f64());
         (converged, iter)
     }
 
@@ -1504,25 +1514,14 @@ impl LejaPhiEval {
         if self.method == "taylor" || scale.abs() < f64::EPSILON {
             return faer::Col::zeros(1);
         }
-        let clock = std::time::Instant::now();
-        let coeffs: Col<c64> = if self.dd_method == "dd_phi" {
-            print!("Running dd_phi. ");
+        perflog!("leja.coefficients");
+        if self.dd_method == "dd_phi" {
             log::info!("Running dd_phi divided difference calc.");
             dd_phi(lp, shift, scale, h, 32, 0)
         } else {
-            print!("Running dd_taylor. ");
             log::info!("Running dd_taylor divided difference calc.");
             dd_taylor(lp, shift, scale, h, 16, 0)
-        };
-        log::info!(
-            "divided difference walltime (s): {}",
-            clock.elapsed().as_secs_f64()
-        );
-        println!(
-            "divided difference walltime (s): {}",
-            clock.elapsed().as_secs_f64()
-        );
-        coeffs
+        }
     }
 
     /// Computes a linear combination of phi-function vector products by leja
@@ -1556,7 +1555,7 @@ impl LejaPhiEval {
     /// The $n \times 1$ matrix holding the linear combination of the
     /// phi-function-vector products.
     pub fn leja_expmv_substep(
-        &mut self,
+        &self,
         ext_a_dt: &DynRefExtendedLinOp,
         tau: f64,
         vb: &[MatRef<'_, f64>],
@@ -1578,7 +1577,7 @@ impl LejaPhiEval {
         let spectrum_tau = if self.prepared_tau.is_some() { tau } else { 1.0 };
         let (shift, scale) = (spectrum_tau * shift, spectrum_tau * scale);
         let p = ext_a_dt.nrows() - n;
-        let fn_init_prefix = |sub_tau: f64, sub_scale: f64, products: &mut usize| {
+        let fn_init_prefix = |sub_tau: f64, sub_scale: f64| {
             if !self.krylov_reuse || !self.prepared_reuse || self.prepared_tau != Some(tau)
                 || sub_scale.abs() < f64::EPSILON || self.method == "taylor"
                 || self.leja_x.n_leja_real() >= self.m
@@ -1589,10 +1588,7 @@ impl LejaPhiEval {
             let (prefix, w_p) = match &self.tay_prefix {
                 Some((cached_tau, prefix, w_p)) if *cached_tau == sub_tau =>
                     (prefix.clone(), w_p.clone()),
-                _ => {
-                    *products += p;
-                    taylor_prefix(ext_a_dt, sub_tau, w_t.as_ref(), p)
-                }
+                _ => taylor_prefix(ext_a_dt, sub_tau, w_t.as_ref(), p),
             };
             Some((p, prefix, faer::Scale(1.0 / sub_scale.powi(p as i32)) * w_p.as_ref()))
         };
@@ -1600,7 +1596,7 @@ impl LejaPhiEval {
         if self.max_substeps == 0 {
             // compute newton polynomial coefficients of exp(z_sc) with z_sc = shift + scale*z
             let coeffs = self.leja_poly_coeffs(&lp, shift, scale, 1.0);
-            let prefix = fn_init_prefix(tau, scale, &mut self.operator_products);
+            let prefix = fn_init_prefix(tau, scale);
 
             // no substep
             let (conv, iters) = self.complex_conj_leja_expmv(
@@ -1614,8 +1610,7 @@ impl LejaPhiEval {
                 prefix,
                 self.krylov_reuse && self.prepared_reuse,
             );
-            self.operator_products += iters;
-            println!(
+            log::debug!(
                 "converged: {}, leja iters: {}, shift: {}, scale: {}",
                 conv, iters, shift, scale
             );
@@ -1628,9 +1623,9 @@ impl LejaPhiEval {
             let scale_tau = scale * sub_frac;
             // Scale the prepared spectrum to the substep.
             let coeffs = self.leja_poly_coeffs(&lp, shift_tau, scale_tau, 1.0);
-            let mut first_prefix = fn_init_prefix(tau_sub, scale_tau, &mut self.operator_products);
+            let mut first_prefix = fn_init_prefix(tau_sub, scale_tau);
             for i in 0..self.max_substeps {
-                println!("substep: {} / {}", i + 1, self.max_substeps);
+                log::debug!("substep: {} / {}", i + 1, self.max_substeps);
                 let prefix = first_prefix.take();
 
                 let (conv, iters) = self.complex_conj_leja_expmv(
@@ -1644,8 +1639,7 @@ impl LejaPhiEval {
                     prefix,
                     i == 0 && self.krylov_reuse && self.prepared_reuse,
                 );
-                self.operator_products += iters;
-                println!(
+                log::debug!(
                     "sub converged: {}, leja iters: {}, shift: {}, scale: {}",
                     conv, iters, shift_tau, scale_tau
                 );
@@ -1755,10 +1749,6 @@ impl LejaPhiEval {
 }
 
 impl LinOpPhikvEvaluator for LejaPhiEval {
-    fn operator_products(&self) -> usize {
-        self.operator_products + self.leja_ellipse_adapter.operator_products()
-    }
-
     fn apply_phi_k_v(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
@@ -1767,14 +1757,12 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         ks: &[usize],
         _par: faer::Par,
     ) -> Mat<f64> {
+        perflog!("leja.apply_phi_k_v");
         ext_a_dt.assert_orders(ks);
         if self.prepared_tau.is_some_and(|prepared_tau| prepared_tau != tau) {
             self.apply_prepare(ext_a_dt, tau, vb, ks, _par);
         }
-        let clock = std::time::Instant::now();
-        let res = self.leja_expmv_substep(ext_a_dt, tau, vb);
-        println!("phi_k_v apply time (s): {}", clock.elapsed().as_secs_f64());
-        res
+        self.leja_expmv_substep(ext_a_dt, tau, vb)
     }
 
     fn apply_phi_k(
@@ -1785,7 +1773,7 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         k: usize,
         _par: faer::Par,
     ) -> Mat<f64> {
-        let clock = std::time::Instant::now();
+        perflog!("leja.apply_phi_k");
         let vbk = [v];
         let ks = [k];
         let ext_a_dt = DynRefExtendedLinOp::new(1.0, a_dt, &vbk, &ks);
@@ -1794,7 +1782,6 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         self.krylov_reuse = false;
         let res = self.leja_expmv_substep(&ext_a_dt, tau, &vbk);
         self.krylov_reuse = reuse;
-        println!("phi_k apply time (s): {}", clock.elapsed().as_secs_f64());
         res
     }
 
@@ -1829,8 +1816,7 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         ks: &[usize],
         _par: faer::Par,
     ) {
-        let clock = std::time::Instant::now();
-        println!("=== Updating Spectrum Parameters ===");
+        perflog!("leja.apply_prepare");
 
         ext_a_dt.assert_orders(ks);
         let (u, _) = ext_a_dt.get_v(vb);
@@ -1845,7 +1831,6 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         let p_eff = *ks.iter().max().expect("at least one order is required");
         let sub_tau = if self.max_substeps == 0 { tau } else { tau / self.max_substeps as f64 };
         let (prefix, w) = taylor_prefix(ext_a_dt, sub_tau, u.as_ref(), p_eff);
-        self.operator_products += p_eff;
         let mut v0 = w.get(0..a_lo.nrows(), ..).to_owned();
         if v0.norm_l2() == 0.0 {
             v0 = Mat::ones(a_lo.nrows(), 1);
@@ -1864,11 +1849,10 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
         self.tay_prefix = if prepared_reuse { Some((sub_tau, prefix, w)) } else { None };
         self.prepared_reuse = prepared_reuse;
         self.prepared_tau = Some(tau);
-        println!(
+        log::debug!(
             "Spectrum params: a: {:0.6e}, b: {:0.6e}, c: {:0.6e}, p: {}",
             a, b, c, if prepared_reuse { p_eff } else { 0 }
         );
-        println!("apply_prepare time (s): {}", clock.elapsed().as_secs_f64());
     }
 }
 
@@ -1880,11 +1864,6 @@ impl LinOpPhikvEvaluator for LejaPhiEval {
 /// a Leja sequence (see [`shift_scale_leja`]). Adapters may also expose Ritz
 /// values and the Krylov subspace used to obtain them.
 pub trait GetSpectrumBounds {
-    /// Cumulative operator products spent estimating the spectrum.
-    fn operator_products(&self) -> usize {
-        0
-    }
-
     /// Updates the spectrum bounds, with optional caching (may skip Arnoldi if unchanged).
     ///
     /// # Arguments
@@ -1964,7 +1943,6 @@ pub trait GetSpectrumBounds {
 /// polynomial evaluator.
 #[derive(Clone, Debug)]
 pub struct LejaEllipseAdapterArnoldiIOM {
-    operator_products: usize,
     // spectrum parameters
     a: f64,
     b: f64,
@@ -2017,7 +1995,6 @@ impl LejaEllipseAdapterArnoldiIOM {
             a,
             b,
             c,
-            operator_products: 0,
             spec_norm: 0.0,
             spec_scale: None,
             spec_norm_tol,
@@ -2033,23 +2010,18 @@ impl LejaEllipseAdapterArnoldiIOM {
 }
 
 impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
-    fn operator_products(&self) -> usize {
-        self.operator_products
-    }
-
     fn update(&mut self, a_lo: &dyn LinOp<f64>, v: MatRef<f64>, scale: f64, force_update: bool) {
         let ones = faer::Mat::ones(a_lo.nrows(), 1);
         let mut av = faer::Mat::zeros(a_lo.nrows(), 1);
         let par = faer::get_global_parallelism();
         let mut mem_buf = MemBuffer::new(a_lo.apply_scratch(ones.ncols(), par));
         a_lo.apply(av.as_mut(), ones.as_ref(), par, MemStack::new(&mut mem_buf));
-        self.operator_products += 1;
         let spec_norm = av.norm_l2();
 
         // A nonzero operator can annihilate the vector of ones, so the norm
         // change test can only be used after the first estimate.
         let norm_diff = (spec_norm - self.spec_norm).abs();
-        println!(
+        log::debug!(
             "Spec norm diff: {:0.4e}, force update: {force_update}",
             norm_diff
         );
@@ -2068,8 +2040,6 @@ impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
                 false,
             );
 
-            // One Ritz value per completed Arnoldi step, including early breakdown.
-            self.operator_products += ritz_re.len();
             // safety factor
             let sf = self.spec_saftey_factor;
             let (a, b, c) = (sf * fit_a, fit_b, sf * fit_c);
@@ -3069,14 +3039,9 @@ mod test_matexp_leja {
 
         adapter.update(&operator, zero.as_ref(), 0.5, false);
         assert!(adapter.get_ritz_leja().is_none());
-        assert_eq!(adapter.operator_products(), 1); // norm probe only
 
         adapter.update(&operator, seed.as_ref(), 0.5, false);
         assert!(adapter.get_ritz_leja().is_some());
-        let products = adapter.operator_products();
-        assert_eq!(products, 2 + adapter.n_ritz());
-        adapter.update(&operator, seed.as_ref(), 0.5, false);
-        assert_eq!(adapter.operator_products(), products + 1); // cached spectrum
         assert_approx_eq!(adapter.get_bounds().0, -2.0, 1e-12);
     }
 

@@ -1,9 +1,11 @@
 //! Lotka-Volterra with EPI3 and a finite-difference Jacobian.
 //! Run with `cargo run --release --example ex_sys_1` (add `--features plot` for SVG).
+//! Add `--features perflog` for a performance summary.
 use ormatex::integrator_builder::{
     DenseExpmMethod, ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
 };
-use ormatex::logger::init_logger;
+use ormatex::logger::{init_logger, print_perflog};
+use ormatex::perflog;
 use ormatex::test_common::TestLvFdSys;
 
 // optional deps for plotting
@@ -17,7 +19,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dt = 0.1;
     let nsteps = 240;
     let krylov = KrylovOptions::default()
-        .with_dense_method(DenseExpmMethod::Pade)
         .with_m(6)
         .with_max_dim(80)
         .with_tol(1e-12);
@@ -37,11 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for &(t, prey, pred) in &samples {
         println!("{t}, {pred}, {prey}");
     }
+    print_perflog();
 
     #[cfg(feature = "plot")]
     plot_time_series(&samples)?;
 
-    solver.solver_stats().print();
     Ok(())
 }
 

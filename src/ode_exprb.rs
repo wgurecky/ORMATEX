@@ -55,8 +55,8 @@
 //!   19 (2010) 209-286, doi:10.1017/S0962492910000048
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::*;
-use crate::ode_traits::{IntegrateExponentialSys, IntegrateSys, StepperExponential, combined_phi};
-use crate::solver_stats::ExponentialSolverStats;
+use crate::perflog;
+use crate::ode_traits::{IntegrateSys, StepperExponential};
 use faer::prelude::*;
 use std::collections::VecDeque;
 
@@ -81,7 +81,6 @@ pub struct ExprbIntegrator<T: LinOpPhikvEvaluator> {
 
     /// Current system solution state
     y_hist: VecDeque<Mat<f64>>,
-    stats: ExponentialSolverStats,
 }
 
 impl<T> ExprbIntegrator<T>
@@ -110,7 +109,6 @@ where
             t: t0,
             tol_fdt: -1.0,
             y_hist,
-            stats: ExponentialSolverStats::default(),
         }
     }
 
@@ -161,8 +159,6 @@ where
         let y0 = self.y_hist[0].as_ref();
 
         let jac = sys.fjac(t, y0);
-        self.stats.jacobian_evaluations += 1;
-        self.stats.rhs_evaluations += 1;
         let fy0 = sys.frhs(t, y0);
         let fy0_dt = fy0.as_ref() * faer::Scale(dt);
         let zero_n = faer::Mat::zeros(y0.nrows(), 1);
@@ -171,7 +167,6 @@ where
         let v = if self.tol_fdt < 0.0 {
             zero_n.clone()
         } else {
-            self.stats.rhs_evaluations += 1;
             self.frhs_fdt(sys, t, y0.as_ref(), fy0.as_ref(), 1e-8)
         };
         let vb2 = faer::Scale(dt.powi(2)) * v.as_ref();
@@ -188,11 +183,10 @@ where
 
         // first stage
         let t_2 = t + dt;
-        let y_2 = y0 + combined_phi(&mut self.expm, &extended, 1.0, vb, ks, &mut self.stats);
+        self.expm.apply_prepare(&extended, 1.0, vb, ks, faer::Par::Seq);
+        let y_2 = y0 + self.expm.apply_phi_k_v(&extended, 1.0, vb, ks, faer::Par::Seq);
 
         // nonlinear remainder
-        self.stats.rhs_evaluations += 1;
-        self.stats.jacobian_vector_products += 1;
         let r_2 = self.remf(
             sys,
             t,
@@ -205,12 +199,9 @@ where
         );
 
         // final stage
-        let start = std::time::Instant::now();
         let correction = self.expm.apply_phi_k(
             &extended.inner_scaled_lop(), 1.0, r_2.as_ref(), 3, faer::Par::Seq,
         );
-        self.stats.phi_time += start.elapsed();
-        self.stats.phi_evaluations += 1;
         let y_new = y_2.as_ref() + 2. * dt * correction;
 
         // embedded error estimate
@@ -222,12 +213,6 @@ where
 
 impl<T> StepperExponential for ExprbIntegrator<T> where T: LinOpPhikvEvaluator {}
 
-impl<T: LinOpPhikvEvaluator> IntegrateExponentialSys for ExprbIntegrator<T> {
-    fn solver_stats(&self) -> ExponentialSolverStats {
-        self.stats
-    }
-}
-
 impl<T> IntegrateSys for ExprbIntegrator<T>
 where
     T: LinOpPhikvEvaluator,
@@ -235,27 +220,13 @@ where
     type TimeType = f64;
     type SysStateType = Mat<f64>;
 
-    fn print_solver_stats(&self) {
-        self.stats.print();
-    }
-
-    fn reset_solver_stats(&mut self) {
-        self.stats = ExponentialSolverStats::default();
-    }
-
     fn step(
         &mut self,
         sys: &dyn OdeSys,
         dt: Self::TimeType,
     ) -> Result<StepResult<Self::TimeType, Self::SysStateType>, StepError> {
-        let start = std::time::Instant::now();
-        let before = self.expm.operator_products();
-        let result = self.step_exprb32(sys, dt);
-        self.stats.jacobian_vector_products += self.expm.operator_products() - before;
-        self.stats.step_time += start.elapsed();
-        self.stats.step_attempts += 1;
-        self.stats.failed_steps += usize::from(result.is_err());
-        result
+        perflog!("ode_exprb.step");
+        self.step_exprb32(sys, dt)
     }
 
     fn time(&self) -> Self::TimeType {
@@ -267,7 +238,6 @@ where
     }
 
     fn accept_step(&mut self, s: StepResult<Self::TimeType, Self::SysStateType>) {
-        self.stats.accepted_steps += 1;
         self.t = s.t;
         self.y_hist.push_front(s.y);
         self.y_hist.truncate(1);

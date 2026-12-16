@@ -28,9 +28,7 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 
-use crate::matexp_traits::LinOpPhikvEvaluator;
-use crate::ode_sys::{DynRefExtendedLinOp, OdeSys, StepError, StepResult};
-pub use crate::solver_stats::ExponentialSolverStats;
+use crate::ode_sys::{OdeSys, StepError, StepResult};
 
 /// Common interface for ODE integrators.
 ///
@@ -89,38 +87,6 @@ pub trait IntegrateSys {
     /// * `t0` - new initial time
     /// * `y0` - new initial state
     fn reset_ic(&mut self, t0: Self::TimeType, y0: Self::SysStateType);
-
-    /// Print the family-specific work and timing summary. Useful in a shared
-    /// integration loop after type erasure. Steppers without statistics do nothing.
-    fn print_solver_stats(&self) {}
-
-    /// Clear counters and timers without changing solution history or solver
-    /// caches. Steppers without statistics do nothing.
-    fn reset_solver_stats(&mut self) {}
-}
-
-/// Statistics available on concrete and builder-created EPI and EXPRB steppers.
-pub trait IntegrateExponentialSys: IntegrateSys {
-    /// Snapshot of work since construction or the last statistics reset.
-    fn solver_stats(&self) -> ExponentialSolverStats;
-}
-
-/// Evaluate the combined phi action used by EPI and the first EXPRB stage.
-pub(crate) fn combined_phi(
-    expm: &mut impl LinOpPhikvEvaluator,
-    extended: &DynRefExtendedLinOp<'_>,
-    tau: f64,
-    vb: &[MatRef<'_, f64>],
-    ks: &[usize],
-    stats: &mut ExponentialSolverStats,
-) -> Mat<f64> {
-    let start = std::time::Instant::now();
-    expm.apply_prepare(extended, tau, vb, ks, faer::Par::Seq);
-    stats.phi_preparations += 1;
-    let result = expm.apply_phi_k_v(extended, tau, vb, ks, faer::Par::Seq);
-    stats.phi_evaluations += 1;
-    stats.phi_time += start.elapsed();
-    result
 }
 
 /// Trait for exponential time integration implementors.

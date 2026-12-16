@@ -129,7 +129,6 @@ impl FromStr for ImplicitMethod {
 /// solver.accept_step(step);
 /// // Remove the provider, keeping BiCGSTAB and the accepted state.
 /// solver.set_precond(None).unwrap();
-/// solver.solver_stats().print();
 /// assert_eq!(solver.time(), 0.25);
 /// ```
 pub struct ImplicitIntegratorBuilder<'a> {

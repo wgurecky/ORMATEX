@@ -4,6 +4,7 @@ use ormatex::integrator_builder::{
     DenseExpmMethod, ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
 };
 use ormatex::test_common::TestBatemanFdSys;
+use ormatex::logger::print_perflog;
 
 // optional deps for plotting
 #[cfg(feature = "plot")]
@@ -38,11 +39,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for &(t, c0, c1, c2) in &samples {
         println!("{t}, {c0:e}, {c1:e}, {c2:e}");
     }
+    print_perflog();
 
     #[cfg(feature = "plot")]
     plot_time_series(&samples)?;
 
-    solver.solver_stats().print();
     Ok(())
 }
 

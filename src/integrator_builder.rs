@@ -52,7 +52,7 @@ use std::fmt;
 use faer::prelude::*;
 
 use crate::ode_implicit::IntegrateImplicitSys;
-use crate::ode_traits::{IntegrateExponentialSys, IntegrateSys};
+use crate::ode_traits::IntegrateSys;
 
 pub use exponential::{
     DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
@@ -64,8 +64,7 @@ pub use implicit::{ImplicitIntegratorBuilder, ImplicitMethod};
 /// A constructed, type-erased ORMATEX time integrator.
 ///
 /// All families can be coerced to this type for a shared time loop. `'a` bounds
-/// borrowed configuration, not the ODE system passed to `step`. The common
-/// interface retains [`IntegrateSys::print_solver_stats`] and [`IntegrateSys::reset_solver_stats`].
+/// borrowed configuration, not the ODE system passed to `step`.
 pub type BuiltIntegrator<'a> = Box<dyn IntegrateSys<TimeType = f64, SysStateType = Mat<f64>> + 'a>;
 
 /// A boxed DIRK or BDF stepper returned by [`ImplicitIntegratorBuilder::build`].
@@ -74,9 +73,8 @@ pub type BuiltIntegrator<'a> = Box<dyn IntegrateSys<TimeType = f64, SysStateType
 pub type BuiltImplicitIntegrator<'a> =
     Box<dyn IntegrateImplicitSys<'a, TimeType = f64, SysStateType = Mat<f64>> + 'a>;
 
-/// A boxed EPI or EXPRB stepper with access to exponential solver statistics.
-pub type BuiltExponentialIntegrator =
-    Box<dyn IntegrateExponentialSys<TimeType = f64, SysStateType = Mat<f64>>>;
+/// A boxed EPI or EXPRB stepper returned by [`ExponentialIntegratorBuilder::build`].
+pub type BuiltExponentialIntegrator = BuiltIntegrator<'static>;
 
 /// Error returned when an integrator configuration is invalid.
 ///

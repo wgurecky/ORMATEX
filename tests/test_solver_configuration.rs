@@ -113,35 +113,11 @@ fn borrowed_provider_in_either_builder_order_and_runtime_replacement() {
         let second = solver.step(&sys, 0.25).unwrap();
         assert!((second.y[(0, 0)] - 22.0 / 35.0).abs() < 1e-12);
         solver.accept_step(second);
-        let stats = solver.solver_stats();
-        assert_eq!(
-            (
-                stats.step_attempts,
-                stats.accepted_steps,
-                stats.failed_steps
-            ),
-            (3, 2, 1)
-        );
-        assert_eq!(
-            (
-                stats.linear_solves,
-                stats.linear_failures,
-                stats.preconditioner_requests
-            ),
-            (3, 1, 2)
-        );
         assert_eq!(builds.get(), 2);
-        solver.reset_solver_stats();
-        assert_eq!(solver.solver_stats(), Default::default());
         assert_eq!(solver.time(), 0.5);
         let third = solver.step(&sys, 0.25).unwrap();
         assert!((third.y[(0, 0)] - 24.0 / 49.0).abs() < 1e-12);
-        assert_eq!(
-            builds.get(),
-            2,
-            "statistics reset must preserve cached factors"
-        );
-        assert_eq!(solver.solver_stats().preconditioner_requests, 1);
+        assert_eq!(builds.get(), 2, "BDF2 should reuse cached factors");
         let mut erased: BuiltIntegrator<'_> = solver;
         erased.accept_step(third);
         assert_eq!(erased.time(), 0.75);
@@ -193,7 +169,7 @@ fn unsupported_provider_is_an_error_and_does_not_replace_borrowed_solver() {
 }
 
 #[test]
-fn taylor_products_include_preparation_and_epi3_remainder_after_reset() {
+fn epi3_with_taylor_integrates_decay_after_startup() {
     let problem = Discretization {
         mass_inv: vec![1.0],
         stiffness: vec![1.0],
@@ -202,30 +178,27 @@ fn taylor_products_include_preparation_and_epi3_remainder_after_reset() {
     let mut solver =
         ExponentialIntegratorBuilder::new(0.0, Mat::ones(1, 1).as_ref(), ExponentialMethod::Epi3)
             .with_tol_fdt(-1.0)
-            .with_taylor(TaylorOptions::default().with_m(4))
+            .with_taylor(TaylorOptions::default())
             .build()
             .unwrap();
-    // Two prefix products and three nonconstant terms of the Taylor polynomial.
     let first = solver.step(&sys, 0.1).unwrap();
-    assert_eq!(solver.solver_stats().jacobian_vector_products, 5);
     solver.accept_step(first);
-    solver.reset_solver_stats();
-    solver.step(&sys, 0.1).unwrap();
-    assert_eq!(solver.solver_stats().jacobian_vector_products, 6);
+    let second = solver.step(&sys, 0.1).unwrap();
+    assert!((second.y[(0, 0)] - (-0.2_f64).exp()).abs() < 1e-8);
 }
 
 #[test]
-fn exponential_stats_include_retries_and_preserve_epi3_history() {
+fn exponential_retries_use_only_accepted_steps() {
     let problem = Discretization {
         mass_inv: vec![0.5, 0.125],
         stiffness: vec![2.0, 32.0],
     };
     let sys = Model(&problem);
-    for (method, rhs, actions) in [
-        (ExponentialMethod::Epi2, 1, 1),
-        (ExponentialMethod::Exprb2, 1, 1),
-        (ExponentialMethod::Epi3, 1, 1),
-        (ExponentialMethod::Exprb3, 2, 2),
+    for method in [
+        ExponentialMethod::Epi2,
+        ExponentialMethod::Exprb2,
+        ExponentialMethod::Epi3,
+        ExponentialMethod::Exprb3,
     ] {
         let mut solver = ExponentialIntegratorBuilder::new(0.0, Mat::ones(2, 1).as_ref(), method)
             .with_tol_fdt(-1.0)
@@ -235,30 +208,9 @@ fn exponential_stats_include_retries_and_preserve_epi3_history() {
         solver.step(&sys, 0.1).unwrap(); // discarded
         let step = solver.step(&sys, 0.05).unwrap();
         solver.accept_step(step);
-        let stats = solver.solver_stats();
-        assert_eq!(
-            (
-                stats.step_attempts,
-                stats.accepted_steps,
-                stats.failed_steps
-            ),
-            (2, 1, 0)
-        );
-        assert_eq!(stats.rhs_evaluations, 2 * rhs);
-        assert_eq!(stats.jacobian_evaluations, 2);
-        assert_eq!(stats.phi_preparations, 2);
-        assert_eq!(stats.phi_evaluations, 2 * actions);
-        assert!(stats.jacobian_vector_products > 0);
-        assert!(stats.step_time >= stats.phi_time);
-        solver.reset_solver_stats();
-        assert_eq!(solver.solver_stats(), Default::default());
         assert_eq!(solver.time(), 0.05);
-        solver.step(&sys, 0.05).unwrap();
-        let expected = if method == ExponentialMethod::Epi3 {
-            2
-        } else {
-            rhs
-        };
-        assert_eq!(solver.solver_stats().rhs_evaluations, expected);
+        let second = solver.step(&sys, 0.05).unwrap();
+        assert!((second.y[(0, 0)] - (-0.1_f64).exp()).abs() < 1e-10);
+        assert!((second.y[(1, 0)] - (-0.4_f64).exp()).abs() < 1e-10);
     }
 }
