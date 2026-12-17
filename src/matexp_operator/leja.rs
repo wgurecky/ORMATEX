@@ -50,16 +50,15 @@
 //!   exponential integrators", J. Comput. Appl. Math. 423 (2023) 114973.
 use faer::complex::{Complex64, ComplexFloat};
 use faer::dyn_stack::{MemBuffer, MemStack};
-use faer::linalg::matmul::triangular::{matmul as tri_matmul, BlockStructure};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 
 use csv;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use statrs::function::factorial;
-use std::cmp::{max, min};
 
 use crate::arnoldi::arnoldi_lop_restarted;
-use crate::matexp_dense::taylor::phik_taylor_bidiag;
+use crate::matexp_dense::taylor::{phik_taylor_banded_ext, phik_taylor_scaling};
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::DynRefExtendedLinOp;
 use crate::matexp_operator::taylor::taylor_prefix;
@@ -793,9 +792,11 @@ impl LejaPoints {
 /// The divided differences on the shifted and scaled points
 /// $\mathrm{shift} + \mathrm{scale} \thinspace z_i$ are computed as the first
 /// column of $\varphi_k(h Z)$, where $Z$ is the lower bidiagonal matrix of
-/// the (shifted, scaled) leja points, see [`LejaPoints::gen_xi`]. The
-/// matrix function is evaluated with a scaling and squaring algorithm,
-/// using a Taylor series for the $\varphi_k$ of the scaled matrix.
+/// the (shifted, scaled) leja points, see [`LejaPoints::gen_xi`]. For the
+/// exponential, apply the scaled Taylor polynomial repeatedly to $e_0$.
+/// Each Horner step uses only the diagonal and constant subdiagonal, so
+/// the storage is linear in the number of points. For higher orders or
+/// very large scaling counts use banded scaling and squaring instead.
 ///
 /// # Arguments
 ///
@@ -822,88 +823,66 @@ pub fn dd_taylor(
     p: usize,
     k: usize,
 ) -> Col<c64> {
-    let n_leja = leja_x.n_leja();
-    let eye = faer::Mat::<c64>::identity(n_leja, n_leja);
-
-    let xi = leja_x.gen_xi();
-    let xi_shift: Mat<c64> = shift * eye.as_ref() + scale * xi.as_ref();
-
-    // compute mean
-    let mu = (h * xi.as_ref()).diagonal().column_vector().sum() / xi.nrows() as f64;
-
-    // shift to zero mean
-    let z = xi_shift - faer::Scale(mu) * eye.as_ref();
-
-    // scaling factor (in powers of 2)
-    let s_scale = z.norm_max();
-    let s = max(
-        ((s_scale.ln() - (2.0 as f64).ln()) / (2.0 as f64).ln()).ceil() as i32,
-        1,
-    );
-    let hs = 1.0 / (2.0 as f64).powi(s);
-
-    // compute phi_k(hs*h*Z) - exploits lower-triangular structure of hs*h*z
-    let mut f_out = phik_taylor_bidiag((hs * h * z).as_ref(), p, k);
-
-    // f_out is lower-triangular (result of phik_taylor_bidiag on a lower-triangular input).
-    // Use triangular matmul for squaring and matvec to avoid touching the zero upper triangle.
-    let alpha = c64::new(1.0, 0.0);
-
-    // squaring
-    let total_mvs = (1usize << s) as usize; // 2^s
-    if total_mvs <= n_leja {
-        // Cheaper: 2^s triangular matvecs instead of (s-1) matmuls.
-        // v is nx1 (Rectangular); f_out is lower-triangular.
-        let mut v: Mat<c64> = f_out.col(0).as_mat().to_owned();
-        let mut tmp_v: Mat<c64> = faer::Mat::zeros(n_leja, 1);
-        for _ in 1..total_mvs {
-            tri_matmul(
-                tmp_v.as_mut(),
-                BlockStructure::Rectangular,
-                faer::Accum::Replace,
-                f_out.as_ref(),
-                BlockStructure::TriangularLower,
-                v.as_ref(),
-                BlockStructure::Rectangular,
-                alpha,
-                faer::Par::Seq,
-            );
-            std::mem::swap(&mut v, &mut tmp_v);
-        }
-        faer::Scale((h * mu).exp()) * v.col(0)
-    } else {
-        // Standard squaring path with triangular matmul.
-        let mut tmp_sq: Mat<c64> = faer::Mat::zeros(n_leja, n_leja);
-        for _ in 0..(s - 1) as usize {
-            tri_matmul(
-                tmp_sq.as_mut(),
-                BlockStructure::TriangularLower,
-                faer::Accum::Replace,
-                f_out.as_ref(),
-                BlockStructure::TriangularLower,
-                f_out.as_ref(),
-                BlockStructure::TriangularLower,
-                alpha,
-                faer::Par::Seq,
-            );
-            std::mem::swap(&mut f_out, &mut tmp_sq);
-        }
-        // Final step: only need first column of f_out^2.
-        let col0: Mat<c64> = f_out.col(0).as_mat().to_owned();
-        let mut tmp_v: Mat<c64> = faer::Mat::zeros(n_leja, 1);
-        tri_matmul(
-            tmp_v.as_mut(),
-            BlockStructure::Rectangular,
-            faer::Accum::Replace,
-            f_out.as_ref(),
-            BlockStructure::TriangularLower,
-            col0.as_ref(),
-            BlockStructure::Rectangular,
-            alpha,
-            faer::Par::Seq,
-        );
-        faer::Scale((h * mu).exp()) * tmp_v.col(0)
+    let n = leja_x.n_leja();
+    if n == 0 {
+        return Col::zeros(0);
     }
+    let sub = h * scale;
+    let mut diag: Vec<_> = (0..n)
+        .map(|i| {
+            c64::new(
+                h * (shift + scale * leja_x.leja_re[i]),
+                sub * leja_x.leja_im[i],
+            )
+        })
+        .collect();
+    // Bound the column sums without a complex hypot at every node.
+    let norm = diag.iter().map(|z| z.re.abs() + z.im.abs()).fold(0.0, f64::max)
+        + sub.abs();
+    let (s, factor) = phik_taylor_scaling(norm, p.max(1), f64::EPSILON);
+    // Switch to squaring once the O(steps * p * n) work exceeds a dense matrix product.
+    let steps = 1usize.checked_shl(s as u32).unwrap_or(usize::MAX);
+    if k != 0 || p == 0 || steps.saturating_mul(p) > n.saturating_mul(n) {
+        let mut z = Mat::zeros(n, n);
+        for i in 0..n {
+            z[(i, i)] = diag[i];
+            if i > 0 {
+                z[(i, i - 1)] = c64::new(sub, 0.0);
+            }
+        }
+        return phik_taylor_banded_ext(z.as_ref(), 1, 0, p, k, Par::Seq)
+            .col(0)
+            .to_owned();
+    }
+
+    // Horner evaluation of T_p(B)x: y <- x + B*y/j. Multiplying by
+    // the lower bidiagonal B grows the active prefix by just one row.
+    for d in &mut diag {
+        *d *= factor;
+    }
+    let sub = sub * factor;
+    let mut x = vec![c64::ZERO; n];
+    x[0] = c64::ONE;
+    let mut y = x.clone();
+    let mut next = x.clone();
+    let mut end = 1;
+    for _ in 0..steps {
+        y[..end].copy_from_slice(&x[..end]);
+        for j in (1..=p).rev() {
+            let inv = 1.0 / j as f64;
+            next[0] = x[0] + diag[0] * y[0] * inv;
+            for i in 1..end {
+                next[i] = x[i] + (diag[i] * y[i] + sub * y[i - 1]) * inv;
+            }
+            if end < n {
+                next[end] = (sub * inv) * y[end - 1];
+                end += 1;
+            }
+            std::mem::swap(&mut y, &mut next);
+        }
+        std::mem::swap(&mut x, &mut y);
+    }
+    Col::from_fn(n, |i| x[i])
 }
 
 /// Compute leja divided differences for $\varphi_k$ using the dd_phi method
@@ -958,32 +937,24 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
         z[l + i] = c64::new(scaled_shift + leja_x.leja_re[i], leja_x.leja_im[i]);
     }
 
-    // Shift normalized z by its mean mu_norm for numerical centering.
-    // The true mean (in scaled units) is mu = hs * mu_norm; corrected below.
+    // Center only the Taylor sweep. The diagonal needs the original nodes;
+    // pairwise differences are invariant under translation.
     let mu_norm: c64 = z.iter().copied().fold(c64::new(0.0, 0.0), |acc, x| acc + x)
         * c64::new(1.0 / total as f64, 0.0);
-    for zi in z.iter_mut() {
-        *zi = *zi - mu_norm;
-    }
-    // Scale mu back to full units for the final exp(mu) factor
-    let mu = mu_norm * c64::new(hs, 0.0);
 
     // Lower triangle of F contains z[i0] - z[j0] (normalized differences).
     // Track max |entry|, then scale back to full units to compute s.
     let mut f_mat: Mat<c64> = Mat::zeros(total, total);
-    let mut max_abs: f64 = 0.0;
+    let mut max_abs_sq: f64 = 0.0;
     for i0 in 0..n {
         for j0 in (i0 + 1)..=n {
             let val = z[i0] - z[j0];
             f_mat[(j0, i0)] = val;
-            let v = val.abs();
-            if v > max_abs {
-                max_abs = v;
-            }
+            max_abs_sq = max_abs_sq.max(val.norm_sqr());
         }
     }
     // Correct for the normalization: the true differences are hs * (z[i]-z[j])
-    max_abs *= hs.abs();
+    let max_abs = max_abs_sq.sqrt() * hs.abs();
 
     // s = max(ceil(max|F_lower_full| / 3.5), 1)
     let s = (max_abs / 3.5).ceil().max(1.0) as usize;
@@ -1005,13 +976,19 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
         dd[kk] = c64::new(running_fraction, 0.0);
     }
 
+    // Undo centering on each scaled factor, not after raising F to the
+    // s-th power. Otherwise a large negative mean can give 0 * infinity
+    // even for a spectrum entirely in the closed left half-plane.
+    let hs_over_s = hs / s_f64;
+    let correction = (mu_norm * hs_over_s).exp();
+
     // H-factorisation sweep - builds F(0) in the upper triangle.
-    // z is normalized here; the hs factor lives in dd, so the combined product
-    // z[j] * dd[k0+1] is equivalent to z_full[j] * dd_unscaled[k0+1].
+    // The nodes are normalized; the hs factor lives in the Taylor seeds.
     for j in (0..=n).rev() {
         // First inner loop - Taylor remainder sweep
+        let centered = z[j] - mu_norm;
         for k0 in ((n - j)..cap_n).rev() {
-            let tmp = z[j] * dd[k0 + 1];
+            let tmp = centered * dd[k0 + 1];
             dd[k0] = dd[k0] + tmp;
         }
         // Second inner loop - divided-difference sweep using F lower triangle.
@@ -1021,9 +998,11 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
             let tmp = f_mat[(k0 + j + 1, j)] * dd[k0 + 1];
             dd[k0] = dd[k0] + tmp;
         }
-        // Store dd[0..=n-j] into upper-triangle row j of F
-        for col in 0..=(n - j) {
-            f_mat[(j, j + col)] = dd[col];
+        // Preserve exp(0) = 1 exactly at repeated zero nodes. The running
+        // differences must stay centered for the next row of the sweep.
+        f_mat[(j, j)] = (hs_over_s * z[j]).exp();
+        for col in 1..=(n - j) {
+            f_mat[(j, j + col)] = correction * dd[col];
         }
         // Zero column j of the lower triangle in-place - entries are no longer
         // needed after this outer iteration, so this replaces the separate triu
@@ -1031,13 +1010,6 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
         for row in (j + 1)..=n {
             f_mat[(row, j)] = c64::new(0.0, 0.0);
         }
-    }
-
-    // Overwrite diagonal: F[i,i] = exp(hs * z_norm[i] / s)
-    // hs applied explicitly here because z is normalized (not fully scaled).
-    let hs_over_s = c64::new(hs / s_f64, 0.0);
-    for i in 0..=n {
-        f_mat[(i, i)] = (hs_over_s * z[i]).exp();
     }
 
     // Squaring phase - pre-allocate two (1xtotal) row buffers and ping-pong
@@ -1057,11 +1029,7 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
             std::mem::swap(&mut buf_a, &mut buf_b);
         }
     }
-    let dd_row = buf_a;
-
-    // Output: exp(mu) * dd_row[l+i].
-    let exp_mu = mu.exp();
-    Col::from_fn(n_leja, |i| exp_mu * dd_row[(0, l + i)])
+    Col::from_fn(n_leja, |i| buf_a[(0, l + i)])
 }
 
 /// Leja point evaluator of linear combinations of phi-function-vector products.
@@ -1520,7 +1488,8 @@ impl PhiEvalLeja {
             dd_phi(lp, shift, scale, h, 32, 0)
         } else {
             log::info!("Running dd_taylor divided difference calc.");
-            dd_taylor(lp, shift, scale, h, 16, 0)
+            // A higher degree reduces the number of scaled actions on wide ellipses.
+            dd_taylor(lp, shift, scale, h, 40, 0)
         }
     }
 
@@ -1921,7 +1890,8 @@ pub trait GetSpectrumBounds {
         None
     }
 
-    /// Get the orthonormal basis and hessenberg matrix of the krylov subspace.
+    /// Get the original Arnoldi basis and Hessenberg matrix. With incomplete
+    /// orthogonalization the basis need not be globally orthonormal.
     /// Default behavior assumes krylov subspace is not available.
     ///
     /// # Returns
@@ -1932,15 +1902,26 @@ pub trait GetSpectrumBounds {
     }
 }
 
+/// Projection used for adaptive Leja spectrum estimates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LejaProjection {
+    /// Use the IOM Hessenberg eigenvalues and a Chebyshev growth estimate.
+    #[default]
+    ArnoldiIOM,
+    /// Use the orthogonal Rayleigh-Ritz projection of the IOM subspace.
+    RayleighRitz,
+}
+
 /// Extracts spectrum information from a LinOp using Arnoldi iteration.
 ///
 /// The spectrum bounds are estimated from the ritz values of the Hessenberg
 /// matrix generated by (incomplete orthogonalization) Arnoldi iteration, see
-/// [`spectrum_arnoldi_iom`]. After the first estimate, it is recomputed when the norm of
-/// the operator applied to a vector of ones changes by more than a tolerance,
-/// when the operator scale changes, or when an update is forced. The Krylov
-/// subspace and the ritz values are stored and can be reused by the leja
-/// polynomial evaluator.
+/// [`spectrum_arnoldi_iom`]. A fixed pseudo-random probe excites modes that
+/// can be absent from the solution. Refit when the action on that probe
+/// changes by more than the tolerance, or when the operator scale changes.
+/// Forced updates use the supplied vector so the basis can be reused for
+/// the matching polynomial action. A Chebyshev growth estimate supplements
+/// the imaginary extent when the Ritz values are nearly real.
 #[derive(Clone, Debug)]
 pub struct LejaEllipseAdapterArnoldiIOM {
     // spectrum parameters
@@ -1948,7 +1929,8 @@ pub struct LejaEllipseAdapterArnoldiIOM {
     b: f64,
     c: f64,
     // spectrum analysis settings
-    spec_norm: f64,
+    probe: Mat<f64>,
+    probe_action: Mat<f64>,
     spec_scale: Option<f64>,
     spec_norm_tol: f64,
     spec_iters: usize,
@@ -1972,7 +1954,7 @@ impl LejaEllipseAdapterArnoldiIOM {
     /// * `a` - initial min real extent of the spectrum
     /// * `b` - initial max real extent of the spectrum
     /// * `c` - initial max imaginary extent of the spectrum
-    /// * `spec_norm_tol` - tolerance used to trigger recomputation of spectrum parameters
+    /// * `spec_norm_tol` - absolute infinity-norm tolerance for the change in probe action
     /// * `spec_iters` - maximum number of arnoldi iterations used in spectrum parameter calc
     /// * `spec_iom` - orthogonalization depth used in arnoldi spectrum parameter estimate
     /// * `spec_saftey_factor` - scaling factor applied to the estimated spectrum parameters
@@ -1995,7 +1977,8 @@ impl LejaEllipseAdapterArnoldiIOM {
             a,
             b,
             c,
-            spec_norm: 0.0,
+            probe: Mat::zeros(0, 1),
+            probe_action: Mat::zeros(0, 1),
             spec_scale: None,
             spec_norm_tol,
             spec_iters,
@@ -2009,51 +1992,128 @@ impl LejaEllipseAdapterArnoldiIOM {
     }
 }
 
-impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
-    fn update(&mut self, a_lo: &dyn LinOp<f64>, v: MatRef<f64>, scale: f64, force_update: bool) {
-        let ones = faer::Mat::ones(a_lo.nrows(), 1);
-        let mut av = faer::Mat::zeros(a_lo.nrows(), 1);
-        let par = faer::get_global_parallelism();
-        let mut mem_buf = MemBuffer::new(a_lo.apply_scratch(ones.ncols(), par));
-        a_lo.apply(av.as_mut(), ones.as_ref(), par, MemStack::new(&mut mem_buf));
-        let spec_norm = av.norm_l2();
-
-        // A nonzero operator can annihilate the vector of ones, so the norm
-        // change test can only be used after the first estimate.
-        let norm_diff = (spec_norm - self.spec_norm).abs();
-        log::debug!(
-            "Spec norm diff: {:0.4e}, force update: {force_update}",
-            norm_diff
-        );
-        if norm_diff > self.spec_norm_tol || self.spec_scale != Some(scale) || force_update {
-            // With no Arnoldi seed (e.g. a stationary state), retain the
-            // current bounds until a spectrum estimate can be made.
-            if self.spec_iters == 0 || !v.norm_l2().recip().is_finite() {
-                return;
+/// Estimate the missing imaginary extent when short-window Arnoldi returns
+/// nearly real Ritz values. For $B=(A-\mathrm{mid})/r$, a normal operator
+/// with spectrum in $[-1,1]$ has $\|T_m(B)\|_2 \le 1$. On a Bernstein
+/// ellipse with foci $\pm 1$ and semi-height $\sinh(t)$, the maximum of
+/// $|T_m|$ is $\cosh(mt)$. Invert this relation for the observed growth.
+/// This is a probe estimate, not an enclosure guarantee for nonnormal $A$.
+///
+/// The extended Arnoldi relation gives $T_m(B)q_0 = Q T_m(\hat H)e_0$
+/// through degree $m$, including the last residual. Use the actual basis
+/// for the norm since incomplete orthogonalization does not preserve it.
+fn chebyshev_height(q: MatRef<f64>, h: MatRef<f64>, a: f64, b: f64) -> f64 {
+    let radius = (b - a) * 0.5;
+    let mid = (a + b) * 0.5;
+    // Limit amplification and work for long, user-specified Arnoldi runs.
+    let m = (h.ncols() - 1).min(32);
+    if m < 2 || radius <= 0.0 {
+        return 0.0;
+    }
+    let mut prev = vec![0.0; m + 1];
+    let mut curr = vec![0.0; m + 1];
+    curr[0] = 1.0;
+    for j in 0..m {
+        let factor = (if j == 0 { 1.0 } else { 2.0 }) / radius;
+        for i in 0..=j {
+            prev[i] = -prev[i] - factor * mid * curr[i];
+        }
+        for col in 0..=j {
+            let weight = factor * curr[col];
+            for row in 0..=col + 1 {
+                prev[row] += h[(row, col)] * weight;
             }
-            let (fit_a, fit_b, fit_c, ritz_re, ritz_im, q, h) = spectrum_arnoldi_iom(
-                a_lo,
-                v.as_ref(),
-                scale,
-                self.spec_iters,
-                self.spec_iom,
-                false,
-            );
+        }
+        std::mem::swap(&mut curr, &mut prev);
+    }
+    let growth = (q.get(.., ..m + 1) * ColRef::from_slice(&curr)).norm_l2();
+    if growth > 1.0 && growth.is_finite() {
+        radius * (growth.acosh() / m as f64).sinh()
+    } else {
+        0.0
+    }
+}
+
+impl LejaEllipseAdapterArnoldiIOM {
+    fn update_projection(
+        &mut self,
+        a_lo: &dyn LinOp<f64>,
+        v: MatRef<f64>,
+        scale: f64,
+        force_update: bool,
+        projection: LejaProjection,
+    ) {
+        if self.spec_iters == 0 || !v.norm_l2().recip().is_finite() {
+            return;
+        }
+        let n = a_lo.nrows();
+        if self.probe.nrows() != n {
+            let mut rng = StdRng::seed_from_u64(42);
+            self.probe = Mat::from_fn(n, 1, |_, _| rng.gen_range(-1.0..1.0));
+            self.probe_action = Mat::zeros(n, 1);
+            self.spec_scale = None;
+        }
+        let mut av = Mat::zeros(n, 1);
+        let par = faer::get_global_parallelism();
+        let mut mem_buf = MemBuffer::new(a_lo.apply_scratch(1, par));
+        a_lo.apply(av.as_mut(), self.probe.as_ref(), par, MemStack::new(&mut mem_buf));
+        let changed = av
+            .col_as_slice(0)
+            .iter()
+            .zip(self.probe_action.col_as_slice(0))
+            .any(|(x, old)| (x - old).abs() > self.spec_norm_tol);
+        if changed || self.spec_scale != Some(scale) || force_update {
+            let seed = if force_update {
+                v
+            } else {
+                self.probe.as_ref()
+            };
+            let (mut q, mut h) = arnoldi_basis(a_lo, seed, scale, self.spec_iters, self.spec_iom);
+            let corrected;
+            let projected = match projection {
+                LejaProjection::ArnoldiIOM => {
+                    let m = h.ncols() - 1;
+                    h.get(..m, ..m)
+                }
+                LejaProjection::RayleighRitz => {
+                    corrected = rayleigh_ritz_projection(q.as_ref(), h.as_ref());
+                    // Krylov reuse evaluates a polynomial in the original H,
+                    // with exactly one step for each retained Ritz value.
+                    let size = corrected.ncols() + 1;
+                    if size < h.ncols() {
+                        q.truncate(n, size);
+                        h.truncate(size, size);
+                        h.col_mut(size - 1).fill(0.0);
+                    }
+                    corrected.as_ref()
+                }
+            };
+            let (fit_a, fit_b, fit_c, ritz_re, ritz_im) = ritz_bounds(projected, false);
 
             // safety factor
             let sf = self.spec_saftey_factor;
-            let (a, b, c) = (sf * fit_a, fit_b, sf * fit_c);
+            let (a, b) = (sf * fit_a, fit_b);
+            let mut c = sf * fit_c;
+            if projection == LejaProjection::ArnoldiIOM && c < (b - a) * 0.5 {
+                c = c.max(sf * chebyshev_height(q.as_ref(), h.as_ref(), a, b));
+            }
 
             self.a = a;
             self.b = b;
             self.c = c;
-            self.spec_norm = spec_norm;
+            self.probe_action = av;
             self.spec_scale = Some(scale);
             self.arnld_q = Some(q);
             self.arnld_h = Some(h);
             self.ritz_re = Some(ritz_re);
             self.ritz_im = Some(ritz_im);
         }
+    }
+}
+
+impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
+    fn update(&mut self, a_lo: &dyn LinOp<f64>, v: MatRef<f64>, scale: f64, force_update: bool) {
+        self.update_projection(a_lo, v, scale, force_update, LejaProjection::ArnoldiIOM);
     }
 
     fn get_bounds(&self) -> (f64, f64, f64) {
@@ -2090,6 +2150,80 @@ impl GetSpectrumBounds for LejaEllipseAdapterArnoldiIOM {
     fn get_krylov_subspace(&self) -> (Option<Mat<f64>>, Option<Mat<f64>>) {
         (self.arnld_q.to_owned(), self.arnld_h.to_owned())
     }
+}
+
+/// Rayleigh-Ritz ellipse estimator using the same probes and incomplete
+/// Arnoldi iteration as [`LejaEllipseAdapterArnoldiIOM`]. The projected
+/// eigenvalues determine both extents without a Chebyshev height correction.
+/// The extra QR factorization costs $O(n m^2)$ but needs no operator actions.
+#[derive(Clone, Debug)]
+pub struct RayleighRitz(LejaEllipseAdapterArnoldiIOM);
+
+impl RayleighRitz {
+    /// Initialize with the bounds, probe tolerance, Arnoldi dimension, IOM
+    /// window and safety factor of [`LejaEllipseAdapterArnoldiIOM::new`].
+    pub fn new(
+        a: f64,
+        b: f64,
+        c: f64,
+        spec_norm_tol: f64,
+        spec_iters: usize,
+        spec_iom: usize,
+        safety_factor: f64,
+    ) -> Self {
+        Self(LejaEllipseAdapterArnoldiIOM::new(
+            a, b, c, spec_norm_tol, spec_iters, spec_iom, safety_factor,
+        ))
+    }
+}
+
+impl GetSpectrumBounds for RayleighRitz {
+    fn update(&mut self, a_lo: &dyn LinOp<f64>, v: MatRef<f64>, scale: f64, force_update: bool) {
+        self.0.update_projection(a_lo, v, scale, force_update, LejaProjection::RayleighRitz);
+    }
+
+    fn get_bounds(&self) -> (f64, f64, f64) {
+        self.0.get_bounds()
+    }
+
+    fn get_shift_scale(&self) -> (f64, f64) {
+        self.0.get_shift_scale()
+    }
+
+    fn get_ritz(&self) -> (Option<Vec<f64>>, Option<Vec<f64>>) {
+        self.0.get_ritz()
+    }
+
+    fn n_ritz(&self) -> usize {
+        self.0.n_ritz()
+    }
+
+    fn get_ritz_leja(&self) -> Option<LejaPoints> {
+        self.0.get_ritz_leja()
+    }
+
+    fn get_krylov_subspace(&self) -> (Option<Mat<f64>>, Option<Mat<f64>>) {
+        self.0.get_krylov_subspace()
+    }
+}
+
+/// Given $A Q_m = Q_{m+1} \bar H_m$, factor $Q_{m+1}=U R$. Then
+/// $U_m^T A U_m R_m = R_{1:m,:} \bar H_m$. The final column of $R$
+/// supplies the residual correction lost by taking eigenvalues of $H_m$.
+/// Solve on the right rather than forming the inverse or $Q_m^T Q_m$.
+fn rayleigh_ritz_projection(q: MatRef<f64>, h: MatRef<f64>) -> Mat<f64> {
+    let qr = q.qr();
+    let r = qr.thin_R();
+    // IOM columns have unit norm. Stop at the first numerically dependent
+    // one to keep a valid Arnoldi prefix and avoid a singular triangular solve.
+    let m = (0..h.ncols() - 1)
+        .take_while(|&i| r[(i, i)].abs() > f64::EPSILON.sqrt())
+        .count();
+    let mut projected = r.get(..m, ..m + 1) * h.get(..m + 1, ..m);
+    r.get(..m, ..m)
+        .transpose()
+        .solve_lower_triangular_in_place(projected.transpose_mut());
+    projected
 }
 
 /// Spectrum adapter with fixed, user supplied spectrum bounds.
@@ -2167,13 +2301,7 @@ pub fn spectrum_gershgorin_disks(_ext_a_lo: &dyn LinOp<f64>) -> (f64, f64, f64) 
     let _b: f64 = 0.0;
     let _c: f64 = 1.0;
 
-    //let diag = ext_a_lo.inner_lop.apply(eye);
-    //let row_sums = ext_a_lo.inner_lop.apply(ones);
-    //let a = (diag - row_sums).min();
-    //let b = 0.0;
-    //let c = row_sums.abs().max();
     todo!("Implement greshgorin disks estimate of spectrum bounds.");
-    //(_a, _b, _c)
 }
 
 /// Using krylov-schur (faer partial eigendecomposition) to estimate
@@ -2327,7 +2455,7 @@ pub fn spectrum_pwr_itr(
 ///
 /// A tuple `(a, b, c, ritz_re, ritz_im, q, h)` of the min real extent, max
 /// real extent, max imaginary extent, the real and imaginary components of
-/// the ritz values, the orthonormal basis $Q$ and the Hessenberg matrix $H$.
+/// the ritz values, the Arnoldi basis $Q$ and the Hessenberg matrix $H$.
 /// The basis and Hessenberg matrix include the extra row and column of the
 /// extended (non-square) Arnoldi iteration, so they have one more column and
 /// row than the number of ritz values.
@@ -2339,22 +2467,33 @@ pub fn spectrum_arnoldi_iom(
     iom: usize,
     update_b: bool,
 ) -> (f64, f64, f64, Vec<f64>, Vec<f64>, Mat<f64>, Mat<f64>) {
-    // allocate hessenberg
-    let mut hs = faer::Mat::zeros(n + 1, n + 1);
-    let mut qs = faer::Mat::zeros(v0.nrows(), n + 1);
-    // run arnoldi
-    let (_, bdwn_n) = arnoldi_lop_restarted(a_lo, scale, v0, hs.as_mut(), qs.as_mut(), 0, n, iom);
+    let (q, h) = arnoldi_basis(a_lo, v0, scale, n, iom);
+    let m = h.ncols() - 1;
+    let (a, b, c, ritz_re, ritz_im) = ritz_bounds(h.get(..m, ..m), update_b);
+    (a, b, c, ritz_re, ritz_im, q, h)
+}
 
-    // trim hessenberg to size
-    let h_dim = min(n, bdwn_n);
-    // get H_{m+1}
-    let h = hs.get(0..h_dim + 1, 0..h_dim + 1).to_owned();
-    let q = qs.get(.., 0..h_dim + 1).to_owned();
-    assert!(h.ncols() == h.nrows());
-    assert!(q.ncols() == h.nrows());
+fn arnoldi_basis(
+    a_lo: &dyn LinOp<f64>,
+    v0: MatRef<f64>,
+    scale: f64,
+    n: usize,
+    iom: usize,
+) -> (Mat<f64>, Mat<f64>) {
+    let n = n.min(v0.nrows());
+    let mut h = Mat::zeros(n + 1, n + 1);
+    let mut q = Mat::zeros(v0.nrows(), n + 1);
+    let (_, m) = arnoldi_lop_restarted(a_lo, scale, v0, h.as_mut(), q.as_mut(), 0, n, iom);
+    h.truncate(m + 1, m + 1);
+    q.truncate(v0.nrows(), m + 1);
+    (q, h)
+}
 
-    // compute the ritz values of H_{m}
-    let ritzv = hs.get(0..h_dim, 0..h_dim).eigenvalues().unwrap();
+fn ritz_bounds(
+    projected: MatRef<f64>,
+    update_b: bool,
+) -> (f64, f64, f64, Vec<f64>, Vec<f64>) {
+    let ritzv = projected.eigenvalues().unwrap();
 
     // eigenvalues of `dt * a_lo`, matching the time-step
     // used in the Leja polynomial.
@@ -2365,10 +2504,10 @@ pub fn spectrum_arnoldi_iom(
     let c = ritz_im.iter().max_by(|a, b| a.total_cmp(b)).unwrap();
 
     if update_b {
-        return (*a, *b, *c, ritz_re, ritz_im, q, h);
+        return (*a, *b, *c, ritz_re, ritz_im);
     }
     // apply artificial spectrum bounds
-    (a.min(-1.0e-2), b.max(0.0), *c, ritz_re, ritz_im, q, h)
+    (a.min(-1.0e-2), b.max(0.0), *c, ritz_re, ritz_im)
 }
 
 /// Evaluate the $\varphi_k(D) v$ product using the leja polynomial approximation
@@ -3043,6 +3182,102 @@ mod test_matexp_leja {
         adapter.update(&operator, seed.as_ref(), 0.5, false);
         assert!(adapter.get_ritz_leja().is_some());
         assert_approx_eq!(adapter.get_bounds().0, -2.0, 1e-12);
+
+        // Both operators annihilate the constant vector. A norm check on
+        // that vector would silently retain the first operator's bounds.
+        let stronger = 3.0 * operator.as_ref();
+        adapter.update(&stronger, seed.as_ref(), 0.5, false);
+        assert_approx_eq!(adapter.get_bounds().0, -6.0, 1e-12);
+    }
+
+    #[test]
+    fn adaptive_leja_sees_modes_missing_from_rhs() {
+        let a = faer::mat![[-1.0, 0.0, 0.0], [0.0, -8.0, -12.0], [0.0, 12.0, -8.0]];
+        let rhs = faer::mat![[1.0], [0.0], [0.0]];
+        let mut adapter = LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 1.0, 1e-8, 3, 3, 1.05);
+        adapter.update(&a, rhs.as_ref(), 0.5, false);
+        let (left, right, height) = adapter.get_bounds();
+        assert!(left <= -4.0 && right >= 0.0 && height >= 6.0);
+
+        // With basis reuse, Q must still start with the supplied vector.
+        adapter.update(&a, rhs.as_ref(), 0.5, true);
+        let q = adapter.get_krylov_subspace().0.unwrap();
+        assert_eq!(q.col(0), rhs.col(0));
+    }
+
+    #[test]
+    fn compare_ellipse_projections_on_periodic_operators() {
+        // The exact Fourier spectrum has real extent [-4d, 0] and height 2v.
+        // Full Arnoldi on the same seed gives an independent projection on
+        // the same finite-dimensional subspace, not the whole spectrum.
+        let n = 128;
+        let rhs = Mat::ones(n, 1);
+        for (d, v) in [(10.0, 0.0), (0.0, 5.0), (10.0, 5.0)] {
+            let mut a = Mat::zeros(n, n);
+            for i in 0..n {
+                a[(i, i)] = -2.0 * d;
+                a[(i, (i + 1) % n)] = d + v;
+                a[(i, (i + n - 1) % n)] = d - v;
+            }
+            let mut iom = LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 1.0, 1e-8, 20, 2, 1.05);
+            let mut rr = RayleighRitz::new(-1.0, 0.0, 1.0, 1e-8, 20, 2, 1.05);
+            iom.update(&a, rhs.as_ref(), 1.0, false);
+            rr.update(&a, rhs.as_ref(), 1.0, false);
+            let (q, h) = rr.get_krylov_subspace();
+            let q = q.unwrap();
+            let (iq, ih) = iom.get_krylov_subspace();
+            assert_eq!(q, iq.unwrap());
+            assert_eq!(h, ih);
+            let (left, right, height, ..) =
+                spectrum_arnoldi_iom(&a, q.col(0).as_mat(), 1.0, 20, 20, false);
+            let (a_rr, b_rr, c_rr) = rr.get_bounds();
+            println!(
+                "d={d}, v={v}: IOM {:?}, RR {:?}, full Arnoldi {:?}",
+                iom.get_bounds(), rr.get_bounds(), (1.05 * left, right, 1.05 * height)
+            );
+            // IOM(2) can give purely real Ritz values for the mixed case.
+            // Both estimators should still recover the imaginary extent.
+            for (a, b, c) in [iom.get_bounds(), rr.get_bounds()] {
+                assert!((a + 4.0 * d).abs() < 8.0, "left={a}");
+                assert!((0.0..2.0).contains(&b), "right={b}");
+                assert!((c - 2.0 * v).abs() < 3.0, "height={c}");
+            }
+            assert!((a_rr - 1.05 * left).abs() < 1e-7);
+            assert!((b_rr - right).abs() < 1e-7);
+            assert!((c_rr - 1.05 * height).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn compare_ellipse_projections_on_nonnormal_real_spectrum() {
+        let a = faer::mat![[-2.0, 100.0], [0.0, -1.0]];
+        let rhs = faer::mat![[0.0], [1.0]];
+        let mut iom = LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 1.0, 1e-8, 20, 2, 1.0);
+        let mut rr = RayleighRitz::new(-1.0, 0.0, 1.0, 1e-8, 20, 2, 1.0);
+        iom.update(&a, rhs.as_ref(), 1.0, true);
+        rr.update(&a, rhs.as_ref(), 1.0, true);
+        println!("triangular: IOM {:?}, RR {:?}", iom.get_bounds(), rr.get_bounds());
+        assert!(iom.get_bounds().2 > 9.0);
+        assert_eq!(rr.get_bounds(), (-2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn rayleigh_ritz_truncates_dependent_iom_prefix() {
+        // IOM(1) repeats e_0, e_1 without detecting the invariant subspace.
+        let mut a = Mat::zeros(4, 4);
+        a[(0, 1)] = 1.0;
+        a[(1, 0)] = 1.0;
+        let seed = faer::mat![[1.0], [0.0], [0.0], [0.0]];
+        let mut rr = RayleighRitz::new(-1.0, 0.0, 1.0, 1e-8, 4, 1, 1.0);
+        rr.update(&a, seed.as_ref(), 0.5, true);
+        assert_eq!(rr.n_ritz(), 2);
+        assert_eq!(rr.get_ritz_leja().unwrap().n_leja(), 2);
+        let (q, h) = rr.get_krylov_subspace();
+        assert_eq!(q.unwrap().shape(), (4, 3));
+        assert_eq!(h.unwrap().shape(), (3, 3));
+        let (left, right, height) = rr.get_bounds();
+        assert!((left + 0.5).abs() < 1e-12 && (right - 0.5).abs() < 1e-12);
+        assert_eq!(height, 0.0);
     }
 
     fn _test_dd_phi(a: f64, b: f64, c: f64, h: f64, n: usize, tol: f64) {
@@ -3052,7 +3287,7 @@ mod test_matexp_leja {
         let k = 0;
 
         let start = Instant::now();
-        let coeffs_ts = dd_taylor(&lp_sc, shift, scale, 1.0, 16, k);
+        let coeffs_ts = dd_taylor(&lp_sc, shift, scale, h, 16, k);
         let coeffs_ts_time = start.elapsed().as_secs_f64();
         // Paper recommends >= 30 extra Taylor terms; use 30 here.
         let start = Instant::now();
@@ -3104,8 +3339,7 @@ mod test_matexp_leja {
         let mut b = 0.001;
         let mut c = 50.58;
         _test_dd_phi(a, b, c, 1.0, 60, 1e-10);
-        _test_dd_phi(a, b, c, 1.0, 60, 1e-10);
-        _test_dd_phi(a, b, c, 1.0, 60, 1e-10);
+        _test_dd_phi(a, b, c, 0.5, 160, 1e-10);
         _test_dd_phi(a, b, c, 1.0, 100, 1e-10);
         _test_dd_phi(a, b, c, 1.0, 300, 1e-10);
 
@@ -3120,6 +3354,38 @@ mod test_matexp_leja {
     }
 
     #[test]
+    fn large_ellipse_divided_differences_through_order_400() {
+        // Match the generated conjugate-pair sequence and the two evaluator
+        // settings. Order 400 requires 401 nodes, including repeated anchors.
+        let (lp, shift, scale) = LejaPoints::new_from_fn("leja_circle")
+            .slice(0, 401)
+            .rescale(-5000.0, 0.0, 500.0);
+        let taylor = dd_taylor(&lp, shift, scale, 1.0, 40, 0);
+        let phi = dd_phi(&lp, shift, scale, 1.0, 32, 0);
+        for j in 0..=400 {
+            let relative = (taylor[j] - phi[j]).abs() / phi[j].abs();
+            assert!(
+                relative < 1e-11,
+                "order {j}: dd_taylor={}, dd_phi={}, relative difference={relative:e}",
+                taylor[j], phi[j]
+            );
+        }
+
+        // Independent 160-digit Newton-Hermite table for exp on the physical
+        // nodes, multiplied by scale^j for the normalized Newton basis.
+        for (j, reference) in [
+            (300, c64::new(178254.82852425816, 21064.000854167376)),
+            (350, c64::new(13147.304573420497, 3007.6650445767325)),
+            (400, c64::new(10475.557475572438, 376.5373857255152)),
+        ] {
+            for value in [taylor[j], phi[j]] {
+                let relative = (value - reference).abs() / reference.abs();
+                assert!(relative < 1e-11, "order {j}: {value}, relative error={relative:e}");
+            }
+        }
+    }
+
+    #[test]
     fn test_dd_phi_negative_scale() {
         let lp = LejaPoints::new_from_lib("leja_circle").slice(0, 40);
         let expected = dd_taylor(&lp, -20.0, -20.0, 1.0, 32, 0);
@@ -3130,21 +3396,25 @@ mod test_matexp_leja {
     }
 
     #[test]
-    fn test_dd_taylor() {
-        // test the divided differences
-        let lp = LejaPoints::new_from_lib("leja_circle").slice(0, 100);
-        let a = -1.0;
-        let b = 0.0;
-        let c = 0.5;
-        let (lp_sc, shift, scale) = lp.rescale(a, b, c);
-
-        // compute the leja polynomial coeffs
-        let coeffs = dd_taylor(&lp_sc, shift, scale, 1.0, 16, 0);
-
-        println!("dd_0: {}", coeffs[0]);
-        println!("dd_1: {}", coeffs[1]);
-        println!("dd_2: {}", coeffs[2]);
-        println!("dd_3: {}", coeffs[3]);
+    fn dd_taylor_repeated_nodes_and_fractional_step() {
+        let lp = LejaPoints::new(vec![0.0; 128], vec![0.0; 128]);
+        // Repeated nodes: exp(h*shift) * (h*scale)^j / j!. Test entries
+        // beyond the first Taylor band, including an odd polynomial degree.
+        for p in [17, 40] {
+            let coeffs = dd_taylor(&lp, -32.0, -32.0, 0.5, p, 0);
+            let mut expected = (-16.0_f64).exp();
+            for j in 0..64 {
+                assert!((coeffs[j].re - expected).abs() < 1e-11 * expected.abs(), "j={j}, p={p}");
+                expected *= -16.0 / (j + 1) as f64;
+            }
+        }
+        // phi_2 at a nilpotent bidiagonal has entries (h*scale)^j / (j+2)!.
+        let coeffs = dd_taylor(&lp, 0.0, 32.0, 0.5, 32, 2);
+        let mut expected = 0.5;
+        for j in 0..32 {
+            assert!((coeffs[j].re - expected).abs() < 1e-11 * expected.abs());
+            expected *= 16.0 / (j + 3) as f64;
+        }
     }
 
     #[test]

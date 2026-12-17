@@ -59,7 +59,8 @@ use crate::matexp_dense::pfd;
 use crate::matexp_dense::taylor::{TaylorExpm, TaylorBandedExpm};
 use crate::matexp_operator::krylov::PhiEvalKrylov;
 use crate::matexp_operator::leja::{
-    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, PhiEvalLeja,
+    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, LejaProjection,
+    PhiEvalLeja, RayleighRitz,
 };
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use crate::ode_epirk::EpirkIntegrator;
@@ -389,7 +390,7 @@ impl KrylovOptions {
 /// Method used to compute the divided differences (Newton polynomial
 /// coefficients) for Leja and Taylor phi-function evaluators.
 ///
-/// Default: `Phi`. The name accepted by `FromStr` is given for each variant.
+/// Default: `Taylor`. The name accepted by `FromStr` is given for each variant.
 ///
 /// # References
 ///
@@ -410,7 +411,7 @@ pub enum LejaDdMethod {
 
 impl Default for LejaDdMethod {
     fn default() -> Self {
-        Self::Phi
+        Self::Taylor
     }
 }
 
@@ -466,8 +467,8 @@ pub enum LejaSpectrum {
         b: f64,
         /// Initial maximum magnitude of the imaginary part of the spectrum.
         c: f64,
-        /// Tolerance on the change of the operator norm estimate that triggers
-        /// re-estimation of the bounds. Valid range: finite and $\ge 0$.
+        /// Refit when the action on a fixed probe changes by more than this
+        /// absolute infinity-norm tolerance. Valid range: finite and $\ge 0$.
         spec_tol: f64,
         /// Maximum number of Arnoldi iterations used to estimate the
         /// spectrum. Not range checked by `build()`.
@@ -578,7 +579,7 @@ impl LejaSpectrum {
 /// interpolation polynomial at Leja points (complex conjugate Leja point
 /// method, CLaPM), which needs only matrix-vector products. The default values
 /// (see the `Default` impl) are: `m = 100`, `max_substeps = 0`, `tol = 1e-8`,
-/// `dd_method = LejaDdMethod::Phi`, `krylov_reuse = false`, and the default
+/// `dd_method = LejaDdMethod::Taylor`, `krylov_reuse = false`, and the default
 /// [`LejaSpectrum`].
 ///
 /// Options are validated when the integrator is built; see
@@ -600,6 +601,7 @@ pub struct LejaOptions {
     dd_method: LejaDdMethod,
     krylov_reuse: bool,
     spectrum: LejaSpectrum,
+    projection: LejaProjection,
 }
 
 impl Default for LejaOptions {
@@ -611,6 +613,7 @@ impl Default for LejaOptions {
             dd_method: LejaDdMethod::default(),
             krylov_reuse: false,
             spectrum: LejaSpectrum::default(),
+            projection: LejaProjection::default(),
         }
     }
 }
@@ -659,7 +662,7 @@ impl LejaOptions {
 
     /// Set the divided difference method.
     ///
-    /// Default: [`LejaDdMethod::Phi`].
+    /// Default: [`LejaDdMethod::Taylor`].
     ///
     /// # Arguments
     ///
@@ -697,6 +700,18 @@ impl LejaOptions {
         self
     }
 
+    /// Select how adaptive spectrum estimates are projected. The default is
+    /// [`LejaProjection::ArnoldiIOM`]. Static bounds bypass the projection.
+    ///
+    /// ```
+    /// use ormatex::integrator_builder::{LejaOptions, LejaProjection};
+    /// let options = LejaOptions::default().with_projection(LejaProjection::RayleighRitz);
+    /// ```
+    pub fn with_projection(mut self, projection: LejaProjection) -> Self {
+        self.projection = projection;
+        self
+    }
+
     /// Check the Leja options.
     ///
     /// # Errors
@@ -731,15 +746,14 @@ impl LejaOptions {
                 iom,
                 safety_factor,
                 ..
-            } => Box::new(LejaEllipseAdapterArnoldiIOM::new(
-                a,
-                b,
-                c,
-                *spec_tol,
-                *spec_iter,
-                *iom,
-                *safety_factor,
-            )),
+            } => match self.projection {
+                LejaProjection::ArnoldiIOM => Box::new(LejaEllipseAdapterArnoldiIOM::new(
+                    a, b, c, *spec_tol, *spec_iter, *iom, *safety_factor,
+                )),
+                LejaProjection::RayleighRitz => Box::new(RayleighRitz::new(
+                    a, b, c, *spec_tol, *spec_iter, *iom, *safety_factor,
+                )),
+            },
         };
         let mut evaluator = PhiEvalLeja::new(
             points,
@@ -761,7 +775,7 @@ impl LejaOptions {
 /// polynomial, using a static spectrum ellipse to shift and scale the
 /// operator. This is cheap but only accurate for small $\Vert hA\Vert $. The default
 /// values (see the `Default` impl) are: `m = 100`, `tol = 1e-8`,
-/// `dd_method = LejaDdMethod::Phi`, `krylov_reuse = false`, and bounds
+/// `dd_method = LejaDdMethod::Taylor`, `krylov_reuse = false`, and bounds
 /// `a = -1`, `b = 0`, `c = 1`.
 ///
 /// Options are validated when the integrator is built; see
@@ -821,7 +835,7 @@ impl TaylorOptions {
 
     /// Set the divided difference method passed to the evaluator.
     ///
-    /// Default: [`LejaDdMethod::Phi`]. The Taylor evaluation path does not
+    /// Default: [`LejaDdMethod::Taylor`]. The Taylor evaluation path does not
     /// compute divided differences, so this setting may have no effect.
     ///
     /// # Arguments
@@ -1106,6 +1120,38 @@ mod tests {
                 .build()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn rayleigh_ritz_preserves_leja_krylov_reuse() {
+        use crate::matexp_traits::DensePhikvEvaluator;
+        use crate::ode_sys::DynRefExtendedLinOp;
+
+        // A nonorthogonal IOM basis needs its original extended H for the
+        // Newton prefix, even though the Ritz nodes use the QR projection.
+        let n = 32;
+        let mut a = Mat::zeros(n, n);
+        for i in 0..n {
+            a[(i, i)] = -4.0;
+            a[(i, (i + 1) % n)] = 3.0;
+            a[(i, (i + n - 1) % n)] = 1.0;
+        }
+        let v = Mat::from_fn(n, 1, |i, _| (i as f64).cos());
+        let vb = [v.as_ref()];
+        let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &[1]);
+        let expected = PadeExpm::new(12).apply_phi_k(a.as_ref(), 0.5, v.as_ref(), 1, Par::Seq);
+        let mut evaluator = LejaOptions::default()
+            .with_projection(LejaProjection::RayleighRitz)
+            .with_spectrum(LejaSpectrum::adaptive(-1.0, 0.0, 1.0, 1e-8, 8, 2, 1.05))
+            .with_krylov_reuse(true)
+            .with_max_substeps(2)
+            .with_tol(1e-13)
+            .evaluator()
+            .unwrap();
+        evaluator.apply_prepare(&ext, 1.0, &vb, &[1], Par::Seq);
+        assert_eq!(evaluator.leja_ellipse_adapter.n_ritz(), 8);
+        let actual = evaluator.apply_phi_k_v(&ext, 1.0, &vb, &[1], Par::Seq);
+        assert!((expected - actual).norm_max() < 1e-11);
     }
 
     #[test]

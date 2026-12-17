@@ -58,6 +58,7 @@ pub use exponential::{
     DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
     KrylovOptions, LejaDdMethod, LejaOptions, LejaSpectrum, TaylorOptions,
 };
+pub use crate::matexp_operator::leja::LejaProjection;
 pub use explicit::{ExplicitIntegratorBuilder, ExplicitMethod};
 pub use implicit::{ImplicitIntegratorBuilder, ImplicitMethod};
 

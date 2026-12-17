@@ -58,7 +58,7 @@ use ormatex_core::linear_solver::BicgstabSolver;
 use ormatex_core::integrator_builder::{
     BuiltIntegrator, DenseExpmMethod, ExponentialEvaluator, ExponentialIntegratorBuilder, ExponentialMethod,
     ExplicitIntegratorBuilder, ExplicitMethod, ImplicitIntegratorBuilder, ImplicitMethod,
-    KrylovOptions, LejaDdMethod, LejaOptions, LejaSpectrum, TaylorOptions,
+    KrylovOptions, LejaDdMethod, LejaOptions, LejaProjection, LejaSpectrum, TaylorOptions,
 };
 use ormatex_core::ode_sys::*;
 
@@ -264,11 +264,11 @@ where
 /// * `max_krylov_dim` - maximum Krylov dimension (100)
 /// * `iom` - incomplete orthogonalization depth, at least 1 (2)
 /// * `expmv_method` - Krylov dense method: `pade`, `cram`, `cram_16`, `parabolic` (`pade`)
-/// * `dd_method` - Leja/Taylor divided differences: `dd_phi` or `dd_taylor` (`dd_phi`)
+/// * `dd_method` - Leja/Taylor divided differences: `dd_phi` or `dd_taylor` (`dd_taylor`)
 /// * `krylov_reuse` - Leja/Taylor, re-use Krylov information (False)
 /// * `max_substeps` - Krylov/Leja, number of equal substeps, 0 for none (0)
 /// * `leja_a`, `leja_b`, `leja_c` - Leja/Taylor spectrum bounds (-1.0, 0.0, 1.0)
-/// * `spec_method` - Leja spectrum, `arnoldi` (adaptive) or `none` (static) (`arnoldi`)
+/// * `spec_method` - Leja spectrum: `arnoldi` (default), `rayleigh_ritz` or `none` (static)
 /// * `spec_tol`, `spec_iter`, `spec_saftey_factor` - adaptive Leja spectrum
 ///   options (1e-8, 20, 1.05)
 ///
@@ -317,7 +317,7 @@ fn integrate_wrapper_rs<'py>(
     let leja_c: f64 =
         get_val_or_default(py, &kd_hash, String::from("leja_c"), 1.0);
     let dd_method: String =
-        get_val_or_default(py, &kd_hash, String::from("dd_method"), String::from("dd_phi"));
+        get_val_or_default(py, &kd_hash, String::from("dd_method"), String::from("dd_taylor"));
     let krylov_reuse: bool =
         get_val_or_default(py, &kd_hash, String::from("krylov_reuse"), false);
     let max_substeps: usize =
@@ -389,33 +389,30 @@ fn integrate_wrapper_rs<'py>(
                 )
             }
             "leja" => {
-                let spectrum = if spec_method.eq_ignore_ascii_case("none") {
-                    LejaSpectrum::static_bounds(leja_a, leja_b, leja_c)
-                } else if spec_method.eq_ignore_ascii_case("arnoldi") {
-                    LejaSpectrum::adaptive(
-                        leja_a,
-                        leja_b,
-                        leja_c,
-                        spec_tol,
-                        spec_iter,
-                        iom,
-                        safety_factor,
-                    )
+                let options = LejaOptions::default();
+                let options = if spec_method.eq_ignore_ascii_case("none") {
+                    options.with_spectrum(LejaSpectrum::static_bounds(leja_a, leja_b, leja_c))
                 } else {
-                    return Err(PyValueError::new_err(format!(
-                        "unsupported Leja spectrum method: {spec_method}"
-                    )));
+                    let projection = match spec_method.to_ascii_lowercase().as_str() {
+                        "arnoldi" => LejaProjection::ArnoldiIOM,
+                        "rayleigh_ritz" => LejaProjection::RayleighRitz,
+                        _ => return Err(PyValueError::new_err(format!(
+                            "unsupported Leja spectrum method: {spec_method}"
+                        ))),
+                    };
+                    options.with_projection(projection).with_spectrum(LejaSpectrum::adaptive(
+                        leja_a, leja_b, leja_c, spec_tol, spec_iter, iom, safety_factor,
+                    ))
                 };
                 let dd_method = LejaDdMethod::from_str(&dd_method)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 ExponentialEvaluator::Leja(
-                    LejaOptions::default()
+                    options
                         .with_m(m)
                         .with_max_substeps(max_substeps)
                         .with_tol(tol)
                         .with_dd_method(dd_method)
-                        .with_krylov_reuse(krylov_reuse)
-                        .with_spectrum(spectrum),
+                        .with_krylov_reuse(krylov_reuse),
                 )
             }
             "taylor" => {
