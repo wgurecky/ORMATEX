@@ -9,8 +9,8 @@ use ormatex::integrator_builder::{
     ImplicitIntegratorBuilder, ImplicitMethod, KrylovOptions, TaylorOptions,
 };
 use ormatex::linear_solver::{
-    BicgstabSolver, LinearSolveStats, LinearSolver, LinearSolverOptions, LinearSystem,
-    PreconditionerProvider, Shift,
+    BicgstabSolver, LinearSolveStats, LinearSolver, LinearSolverOptions, LinearSystemWop,
+    PreconditionerProvider, WopCoeffs,
 };
 use ormatex::newton::NewtonOptions;
 use ormatex::ode_sys::{OdeSys, StepError};
@@ -44,21 +44,21 @@ impl OdeSys for Model<'_> {
 struct Jacobi<'a> {
     problem: &'a Discretization,
     builds: &'a Cell<usize>,
-    cache: Option<(Shift, Diag<f64>)>,
+    cache: Option<(WopCoeffs, Diag<f64>)>,
 }
 
 impl PreconditionerProvider for Jacobi<'_> {
     fn prepare(
         &mut self,
-        lin_sys: LinearSystem<'_>,
+        wop_sys: LinearSystemWop<'_>,
     ) -> Result<Option<&dyn Precond<f64>>, StepError> {
-        let shift = lin_sys.shift;
-        if self.cache.as_ref().map(|(s, _)| *s) != Some(shift) {
+        let wop_coeffs = wop_sys.wop_coeffs;
+        if self.cache.as_ref().map(|(coeffs, _)| *coeffs) != Some(wop_coeffs) {
             self.builds.set(self.builds.get() + 1);
             let inv = Col::from_fn(self.problem.mass_inv.len(), |i| {
-                (shift.mass + shift.jacobian * self.problem.jac_diag(i)).recip()
+                (wop_coeffs.mass + wop_coeffs.jacobian * self.problem.jac_diag(i)).recip()
             });
-            self.cache = Some((shift, inv.into_diagonal()));
+            self.cache = Some((wop_coeffs, inv.into_diagonal()));
         }
         Ok(self.cache.as_ref().map(|(_, inv)| inv as &dyn Precond<f64>))
     }
@@ -130,7 +130,7 @@ fn unsupported_provider_is_an_error_and_does_not_replace_borrowed_solver() {
     impl LinearSolver<'_> for Custom<'_> {
         fn solve(
             &mut self,
-            _: LinearSystem<'_>,
+            _: LinearSystemWop<'_>,
             _: MatRef<f64>,
             _: MatMut<f64>,
             _: &LinearSolverOptions,

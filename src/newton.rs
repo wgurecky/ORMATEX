@@ -26,9 +26,9 @@
 //!   doi:10.1016/j.jcp.2003.08.010
 use crate::linear_solver::{
     GmresSolver, LinearSolveKind, LinearSolveStats, LinearSolver, LinearSolverOptions,
-    LinearSystem, PreconditionerProvider,
+    LinearSystemWop, PreconditionerProvider,
 };
-use crate::ode_sys::{OdeSys, Shift, ShiftedLinOp, StepError};
+use crate::ode_sys::{OdeSys, ShiftedLinOp, StepError, WopCoeffs};
 use crate::perflog;
 use faer::prelude::*;
 
@@ -112,7 +112,6 @@ impl NewtonOptions {
 }
 
 const ITERATION_LIMIT: usize = 1;
-const LINEAR_FAILURE: usize = 2;
 const LINE_SEARCH_FAILURE: usize = 3;
 const STAGNATION: usize = 4;
 const INVALID_INPUT: usize = 5;
@@ -166,46 +165,25 @@ impl<'a> NewtonSolver<'a> {
 
     pub(crate) fn solve_linear(
         &mut self,
-        lin_sys: LinearSystem<'_>,
+        wop_sys: LinearSystemWop<'_>,
         rhs: MatRef<'_, f64>,
-        mut solution: MatMut<'_, f64>,
+        solution: MatMut<'_, f64>,
     ) -> Result<LinearSolveStats, StepError> {
         perflog!("newton.solve_linear");
-        lin_sys.validate_shape(rhs, solution.as_ref())?;
-        solution.fill(0.0);
-        let stats = self
-            .linear_solver
-            .solve(lin_sys, rhs, solution.as_mut(), &self.options.linear)?;
-        if !stats.residual_norm.is_finite() || !solution.as_ref().is_all_finite() {
-            return Err(newton_error(
-                NONFINITE_VALUE,
-                "non-finite linear solve result",
-            ));
-        }
-        let target = self.options.linear.target(rhs.norm_l2());
-        if stats.residual_norm < 0.0 || stats.residual_norm > target {
-            return Err(newton_error(
-                LINEAR_FAILURE,
-                format!(
-                    "linear residual {:.6e} outside tolerance {target:.6e}",
-                    stats.residual_norm
-                ),
-            ));
-        }
-        Ok(stats)
+        wop_sys.solve_checked(self.linear_solver.as_mut(), rhs, solution, &self.options.linear)
     }
 
     /// Solve `f(t, x) = 0` with the specified search operator. Use
-    /// [`Shift::JACOBIAN`] for an ordinary Newton direction. Other shifts may
+    /// [`WopCoeffs::JACOBIAN`] for an ordinary Newton direction. Other coefficients may
     /// produce a non-descent direction for backtracking.
     pub fn solve_sys(
         &mut self,
         sys: &dyn OdeSys,
         t: f64,
         x0: MatRef<'_, f64>,
-        shift: Shift,
+        wop_coeffs: WopCoeffs,
     ) -> Result<Mat<f64>, StepError> {
-        let mass = if shift.mass == 0.0 {
+        let mass = if wop_coeffs.mass == 0.0 {
             None
         } else {
             sys.fmass(t)
@@ -214,7 +192,7 @@ impl<'a> NewtonSolver<'a> {
             t,
             x0,
             |t, x| sys.frhs(t, x),
-            |t, x| ShiftedLinOp::new(sys.fjac(t, x), mass.as_deref(), shift),
+            |t, x| ShiftedLinOp::new(sys.fjac(t, x), mass.as_deref(), wop_coeffs),
         )
     }
 
@@ -232,16 +210,16 @@ impl<'a> NewtonSolver<'a> {
     ///
     /// # Arguments
     ///
-    /// * `t` - time passed to `gf` and `make_w_op`
+    /// * `t` - time passed to `gf` and `make_wop`
     /// * `x0` - initial guess, an $n \times 1$ column
     /// * `gf` - residual function, `gf(t, x)` returns $G(x)$ with the same shape as `x`
-    /// * `make_w_op` - constructs the Newton operator $W$ at $(t, x)$
+    /// * `make_wop` - constructs the Newton operator $W$ at $(t, x)$
     pub fn solve<'jac>(
         &mut self,
         t: f64,
         x0: MatRef<'_, f64>,
         gf: impl Fn(f64, MatRef<'_, f64>) -> Mat<f64>,
-        make_w_op: impl Fn(f64, MatRef<'_, f64>) -> ShiftedLinOp<'jac>,
+        make_wop: impl Fn(f64, MatRef<'_, f64>) -> ShiftedLinOp<'jac>,
     ) -> Result<Mat<f64>, StepError> {
         let options = self.options;
         options
@@ -291,15 +269,15 @@ impl<'a> NewtonSolver<'a> {
         let mut a = Mat::zeros(x.nrows(), 1);
         for iteration in 1..=options.max_iters {
             let stats = {
-                let w_op = make_w_op(t, x.as_ref());
-                let lin_sys = LinearSystem {
-                    w_op: &w_op,
+                let wop = make_wop(t, x.as_ref());
+                let wop_sys = LinearSystemWop {
+                    wop: &wop,
                     t,
                     x: x.as_ref(),
-                    shift: w_op.shift(),
+                    wop_coeffs: wop.wop_coeffs(),
                     kind: LinearSolveKind::Newton { iteration },
                 };
-                self.solve_linear(lin_sys, residual.as_ref(), a.as_mut())
+                self.solve_linear(wop_sys, residual.as_ref(), a.as_mut())
                     .map_err(|mut err| {
                         err.msg = format!("Newton iteration {iteration}: {err}");
                         err
@@ -389,14 +367,14 @@ impl<'a> NewtonSolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linear_solver::{FixedPrecond, PreconditionerProvider};
+    use crate::linear_solver::{FixedPrecond, PreconditionerProvider, LINEAR_FAILURE};
     use crate::test_common::TestQuadSys;
     use faer::matrix_free::Precond;
     use std::cell::Cell;
     use std::rc::Rc;
 
     fn scalar_jac(value: f64) -> ShiftedLinOp<'static> {
-        ShiftedLinOp::new(Box::new(faer::mat![[value]]), None, Shift::JACOBIAN)
+        ShiftedLinOp::new(Box::new(faer::mat![[value]]), None, WopCoeffs::JACOBIAN)
     }
 
     #[test]
@@ -436,13 +414,13 @@ mod tests {
             ..NewtonOptions::default()
         };
         let err = NewtonSolver::new(options)
-            .solve_sys(&sys, 0.0, x0.as_ref(), Shift::JACOBIAN)
+            .solve_sys(&sys, 0.0, x0.as_ref(), WopCoeffs::JACOBIAN)
             .unwrap_err();
         assert_eq!(err.error_code, ITERATION_LIMIT);
 
         options.line_search = Some(BacktrackingOptions::default());
         let solution = NewtonSolver::new(options)
-            .solve_sys(&sys, 0.0, x0.as_ref(), Shift::JACOBIAN)
+            .solve_sys(&sys, 0.0, x0.as_ref(), WopCoeffs::JACOBIAN)
             .unwrap();
         assert!((solution[(0, 0)] - 1.0).abs() < options.residual_atol);
     }
@@ -473,16 +451,16 @@ mod tests {
         impl PreconditionerProvider for SqrtPrecond {
             fn prepare(
                 &mut self,
-                lin_sys: LinearSystem<'_>,
+                wop_sys: LinearSystemWop<'_>,
             ) -> Result<Option<&dyn Precond<f64>>, StepError> {
                 self.calls.set(self.calls.get() + 1);
                 assert_eq!(
-                    lin_sys.kind,
+                    wop_sys.kind,
                     LinearSolveKind::Newton {
                         iteration: self.calls.get()
                     }
                 );
-                self.inverse[(0, 0)] = 2.0 * lin_sys.x[(0, 0)].sqrt();
+                self.inverse[(0, 0)] = 2.0 * wop_sys.x[(0, 0)].sqrt();
                 Ok(Some(&self.inverse))
             }
         }
@@ -522,7 +500,7 @@ mod tests {
                 &sys,
                 0.0,
                 x0.as_ref(),
-                Shift {
+                WopCoeffs {
                     mass: -8.0,
                     jacobian: 1.0,
                 },
@@ -578,7 +556,7 @@ mod tests {
             ShiftedLinOp::new(
                 Box::new(faer::col![1.0, 1024.0].into_diagonal()),
                 None,
-                Shift::JACOBIAN,
+                WopCoeffs::JACOBIAN,
             )
         };
         let preconditioner = FixedPrecond(faer::col![1.0, 1.0 / 1024.0].into_diagonal());
@@ -622,7 +600,7 @@ mod tests {
         impl PreconditionerProvider for FailedSetup {
             fn prepare(
                 &mut self,
-                _: LinearSystem<'_>,
+                _: LinearSystemWop<'_>,
             ) -> Result<Option<&dyn Precond<f64>>, StepError> {
                 Err(StepError {
                     error_code: 42,
@@ -667,11 +645,11 @@ mod tests {
         let err = NewtonSolver::new(options)
             .with_lin_solver(GmresSolver::default().with_precond(FixedPrecond(singular.clone())))
             .solve_linear(
-                LinearSystem {
-                    w_op: &identity,
+                LinearSystemWop {
+                    wop: &identity,
                     t: 0.0,
                     x: rhs.as_ref(),
-                    shift: Shift::JACOBIAN,
+                    wop_coeffs: WopCoeffs::JACOBIAN,
                     kind: LinearSolveKind::Newton { iteration: 1 },
                 },
                 rhs.as_ref(),
@@ -702,11 +680,11 @@ mod tests {
                 GmresSolver::default().with_precond(FixedPrecond(badly_scaled.clone())),
             )
             .solve_linear(
-                LinearSystem {
-                    w_op: &scaled_op,
+                LinearSystemWop {
+                    wop: &scaled_op,
                     t: 0.0,
                     x: rhs.as_ref(),
-                    shift: Shift::JACOBIAN,
+                    wop_coeffs: WopCoeffs::JACOBIAN,
                     kind: LinearSolveKind::Newton { iteration: 1 },
                 },
                 rhs.as_ref(),
@@ -729,11 +707,11 @@ mod tests {
                 GmresSolver::default().with_precond(FixedPrecond(badly_scaled.clone())),
             )
             .solve_linear(
-                LinearSystem {
-                    w_op: &scaled_op,
+                LinearSystemWop {
+                    wop: &scaled_op,
                     t: 0.0,
                     x: rhs.as_ref(),
-                    shift: Shift::JACOBIAN,
+                    wop_coeffs: WopCoeffs::JACOBIAN,
                     kind: LinearSolveKind::Newton { iteration: 1 },
                 },
                 rhs.as_ref(),
@@ -762,7 +740,7 @@ mod tests {
             ..NewtonOptions::default()
         };
         let solution = NewtonSolver::new(options)
-            .solve_sys(&AffineSys, 0.0, x0.as_ref(), Shift::JACOBIAN)
+            .solve_sys(&AffineSys, 0.0, x0.as_ref(), WopCoeffs::JACOBIAN)
             .unwrap();
         assert_eq!(solution[(0, 0)], 0.5);
     }

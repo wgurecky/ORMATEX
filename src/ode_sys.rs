@@ -347,6 +347,7 @@ pub struct DynRefExtendedLinOp<'a> {
     bmat: faer::Mat<f64>,
     kmat: faer::Mat<f64>,
     ks: Vec<usize>,
+    linearization: Option<(f64, MatRef<'a, f64>)>,
 }
 
 impl<'a> DynRefExtendedLinOp<'a> {
@@ -372,7 +373,21 @@ impl<'a> DynRefExtendedLinOp<'a> {
             bmat,
             kmat,
             ks: ks.to_vec(),
+            linearization: None,
         }
+    }
+
+    /// Attach the point where the inner Jacobian was evaluated, for use by
+    /// state-dependent preconditioners. Standalone matrix products omit it.
+    pub fn with_linearization(mut self, t: f64, x: MatRef<'a, f64>) -> Self {
+        assert_eq!(x.shape(), (self.inner_lop.nrows(), 1));
+        self.linearization = Some((t, x));
+        self
+    }
+
+    /// The original real ODE linearization, if supplied.
+    pub fn linearization(&self) -> Option<(f64, MatRef<'a, f64>)> {
+        self.linearization
     }
 
     /// Returns the unscaled inner linear operator.
@@ -393,8 +408,13 @@ impl<'a> DynRefExtendedLinOp<'a> {
         ScaledLinOp { inner_lop: self.inner_lop, scale: self.dt }
     }
 
+    /// Phi orders used to construct the extended operator, in input order.
+    pub fn orders(&self) -> &[usize] {
+        &self.ks
+    }
+
     pub(crate) fn assert_orders(&self, ks: &[usize]) {
-        assert_eq!(self.ks, ks, "orders differ from the extended operator");
+        assert_eq!(self.orders(), ks, "orders differ from the extended operator");
     }
 
     /// Create the starting vector for this extended linop.
@@ -462,30 +482,30 @@ impl<'a> LinOp<f64> for DynRefExtendedLinOp<'a> {
     }
 }
 
-/// Coefficients of the linear operator `mass * M + jacobian * J`.
+/// Signed coefficients of the W operator `W = mass * M + jacobian * J`.
 ///
 /// The implicit steppers use `f64`. Complex coefficients can describe a
 /// partial-fraction term with denominator `h * J - pole * M`:
 ///
 /// ```
 /// use num_complex::Complex64;
-/// use ormatex::ode_sys::Shift;
+/// use ormatex::ode_sys::WopCoeffs;
 ///
 /// let pole = Complex64::new(2.0, 3.0);
 /// let h = Complex64::new(0.25, 0.0);
-/// let shift = Shift { mass: -pole, jacobian: h };
-/// assert_eq!(shift.mass, Complex64::new(-2.0, -3.0));
-/// assert_eq!(Shift::implicit(pole).jacobian, -pole);
+/// let wop_coeffs = WopCoeffs { mass: -pole, jacobian: h };
+/// assert_eq!(wop_coeffs.mass, Complex64::new(-2.0, -3.0));
+/// assert_eq!(WopCoeffs::implicit(pole).jacobian, -pole);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Shift<T = f64> {
+pub struct WopCoeffs<T = f64> {
     /// Coefficient of the mass matrix (identity when absent).
     pub mass: T,
     /// Signed coefficient of the right-hand-side Jacobian.
     pub jacobian: T,
 }
 
-impl<T: ConstOne + ConstZero> Shift<T> {
+impl<T: ConstOne + ConstZero> WopCoeffs<T> {
     /// An explicit stage's mass solve.
     pub const MASS: Self = Self {
         mass: T::ONE,
@@ -498,7 +518,7 @@ impl<T: ConstOne + ConstZero> Shift<T> {
     };
 }
 
-impl<T: ConstOne + Neg<Output = T>> Shift<T> {
+impl<T: ConstOne + Neg<Output = T>> WopCoeffs<T> {
     /// `M - dt_a * J`, where `dt_a` includes the integration coefficient.
     pub fn implicit(dt_a: T) -> Self {
         Self {
@@ -514,7 +534,7 @@ impl<T: ConstOne + Neg<Output = T>> Shift<T> {
 pub struct ShiftedLinOp<'a> {
     jacobian: Box<dyn LinOp<f64> + 'a>,
     mass: Option<&'a dyn LinOp<f64>>,
-    shift: Shift,
+    wop_coeffs: WopCoeffs,
 }
 
 impl<'a> ShiftedLinOp<'a> {
@@ -522,18 +542,18 @@ impl<'a> ShiftedLinOp<'a> {
     pub fn new(
         jacobian: Box<dyn LinOp<f64> + 'a>,
         mass: Option<&'a dyn LinOp<f64>>,
-        shift: Shift,
+        wop_coeffs: WopCoeffs,
     ) -> Self {
         Self {
             jacobian,
-            mass: mass.filter(|_| shift.mass != 0.0),
-            shift,
+            mass: mass.filter(|_| wop_coeffs.mass != 0.0),
+            wop_coeffs,
         }
     }
 
     /// Coefficients used by this operator, also passed to the linear solver.
-    pub fn shift(&self) -> Shift {
-        self.shift
+    pub fn wop_coeffs(&self) -> WopCoeffs {
+        self.wop_coeffs
     }
 }
 
@@ -555,20 +575,20 @@ impl LinOp<f64> for ShiftedLinOp<'_> {
     }
 
     fn apply(&self, mut out: MatMut<f64>, rhs: MatRef<f64>, par: Par, stack: &mut MemStack) {
-        if self.shift.jacobian == 0.0 {
+        if self.wop_coeffs.jacobian == 0.0 {
             out.fill(0.0);
         } else {
             self.jacobian.apply(out.rb_mut(), rhs, par, stack);
-            out *= self.shift.jacobian;
+            out *= self.wop_coeffs.jacobian;
         }
         if let Some(mass) = self.mass {
             let (mut mv, scratch) =
                 faer::linalg::temp_mat_zeroed::<f64, _, _>(self.nrows(), rhs.ncols(), stack);
             let mut mv = mv.as_mat_mut();
             mass.apply(mv.rb_mut(), rhs, par, scratch);
-            faer::zip!(out, mv.as_ref()).for_each(|faer::unzip!(y, v)| *y += self.shift.mass * *v);
-        } else if self.shift.mass != 0.0 {
-            faer::zip!(out, rhs).for_each(|faer::unzip!(y, v)| *y += self.shift.mass * *v);
+            faer::zip!(out, mv.as_ref()).for_each(|faer::unzip!(y, v)| *y += self.wop_coeffs.mass * *v);
+        } else if self.wop_coeffs.mass != 0.0 {
+            faer::zip!(out, rhs).for_each(|faer::unzip!(y, v)| *y += self.wop_coeffs.mass * *v);
         }
     }
 
@@ -891,7 +911,7 @@ mod test_fd_jac {
         let jac = ShiftedLinOp::new(
             Box::new(jac),
             None,
-            Shift {
+            WopCoeffs {
                 mass: 3.0,
                 jacobian: 2.0,
             },

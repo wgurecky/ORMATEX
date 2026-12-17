@@ -199,9 +199,9 @@ where
         let zero_mat = faer::Mat::zeros(y0.nrows(), 1);
         let vb = [zero_mat.as_ref(), fy0_dt.as_ref(), vb2.as_ref()];
         let ks = [0, 1, 2];
-        let extended = DynRefExtendedLinOp::new(dt, jac.as_ref(), &vb, &ks);
+        let extended = DynRefExtendedLinOp::new(dt, jac.as_ref(), &vb, &ks).with_linearization(t, y0);
         self.expm.apply_prepare(&extended, 1.0, &vb, &ks, faer::Par::Seq);
-        let y_new = y0 + self.expm.apply_phi_k_v(&extended, 1.0, &vb, &ks, faer::Par::Seq);
+        let y_new = y0 + self.expm.try_apply_phi_k_v(&extended, 1.0, &vb, &ks, faer::Par::Seq)?;
 
         // return result
         Ok(StepResult::new(t + dt, dt, y_new, None))
@@ -259,9 +259,9 @@ where
         let zero_mat = faer::Mat::zeros(y0.nrows(), 1);
         let vb = [zero_mat.as_ref(), fy0_dt.as_ref(), vb2.as_ref()];
         let ks = [0, 1, 2];
-        let extended = DynRefExtendedLinOp::new(dt, jac.as_ref(), &vb, &ks);
+        let extended = DynRefExtendedLinOp::new(dt, jac.as_ref(), &vb, &ks).with_linearization(t, y0);
         self.expm.apply_prepare(&extended, 1.0, &vb, &ks, faer::Par::Seq);
-        let y_new = y0 + self.expm.apply_phi_k_v(&extended, 1.0, &vb, &ks, faer::Par::Seq);
+        let y_new = y0 + self.expm.try_apply_phi_k_v(&extended, 1.0, &vb, &ks, faer::Par::Seq)?;
 
         // return result
         Ok(StepResult::new(t + dt, dt, y_new, None))
@@ -314,6 +314,7 @@ where
     }
 
     fn reset_ic(&mut self, t0: Self::TimeType, y0: Self::SysStateType) {
+        self.expm.reset();
         self.y_hist.clear();
         self.t_hist.clear();
         self.y_hist.push_front(y0.to_owned());

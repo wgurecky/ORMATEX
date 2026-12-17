@@ -66,7 +66,7 @@ use crate::ode_epirk::EpirkIntegrator;
 use crate::ode_exprb::ExprbIntegrator;
 
 use crate::integrator_builder::{
-    nonnegative_f64, positive_f64, BuiltExponentialIntegrator, IntegratorBuildError,
+    nonnegative_f64, positive_f64, BuiltExponentialIntegrator, BuiltIntegrator, IntegratorBuildError,
 };
 
 /// Exponential time integration methods available from
@@ -1027,26 +1027,28 @@ impl ExponentialIntegratorBuilder {
     /// * for a Taylor evaluator: `tol` is not finite and positive, `m` is 0,
     ///   or the bounds `a`, `b`, `c` are not finite, `a > b` or `c < 0`.
     pub fn build(&self) -> Result<BuiltExponentialIntegrator, IntegratorBuildError> {
-        if !self.tol_fdt.is_finite() {
-            return Err(IntegratorBuildError::new("tol_fdt must be finite"));
-        }
         match &self.evaluator {
             ExponentialEvaluator::Krylov(options) => {
                 options.validate()?;
-                self.build_with(options.evaluator())
+                self.build_with_evaluator(options.evaluator())
             }
-            ExponentialEvaluator::Leja(options) => self.build_with(options.evaluator()?),
-            ExponentialEvaluator::Taylor(options) => self.build_with(options.evaluator()?),
+            ExponentialEvaluator::Leja(options) => self.build_with_evaluator(options.evaluator()?),
+            ExponentialEvaluator::Taylor(options) => self.build_with_evaluator(options.evaluator()?),
         }
     }
 
-    /// Construct the integrator around an already constructed evaluator.
-    fn build_with<T>(&self, evaluator: T) -> Result<BuiltExponentialIntegrator, IntegratorBuildError>
+    /// Use a supplied evaluator instead of the configured evaluator options.
+    /// This allows a [`crate::matexp_operator::pfd::PhiEvalPfd`] solver to
+    /// borrow problem data for the lifetime of its preconditioner.
+    pub fn build_with_evaluator<'a, T>(&self, evaluator: T) -> Result<BuiltIntegrator<'a>, IntegratorBuildError>
     where
-        T: LinOpPhikvEvaluator + 'static,
+        T: LinOpPhikvEvaluator + 'a,
     {
+        if !self.tol_fdt.is_finite() {
+            return Err(IntegratorBuildError::new("tol_fdt must be finite"));
+        }
         let method = self.method.name().to_string();
-        let solver: BuiltExponentialIntegrator = match self.method {
+        let solver: BuiltIntegrator<'a> = match self.method {
             ExponentialMethod::Exprb3 => Box::new(
                 ExprbIntegrator::new(self.t0, self.y0.as_ref(), method, evaluator)
                     .with_opt(String::from("tol_fdt"), self.tol_fdt),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    LinOpRef, LinearSolveStats, LinearSolver, LinearSolverOptions, LinearSystem,
+    LinOpRef, LinearSolveStats, LinearSolver, LinearSolverOptions, LinearSystemWop,
     PreconditionerProvider, prepare_precond,
 };
 use crate::ode_sys::StepError;
@@ -10,6 +10,7 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::matrix_free::IdentityPrecond;
 use faer::matrix_free::bicgstab::{BicgParams, bicgstab, bicgstab_scratch};
 use faer::prelude::*;
+use faer_traits::ComplexField;
 
 /// Faer's matrix-free BiCGSTAB with optional right preconditioning.
 /// Unlike unrestarted GMRES, its workspace does not grow with the iteration limit.
@@ -26,14 +27,14 @@ use faer::prelude::*;
 ///     .build().unwrap();
 /// ```
 #[derive(Default)]
-pub struct BicgstabSolver<'a> {
-    precond: Option<Box<dyn PreconditionerProvider + 'a>>,
+pub struct BicgstabSolver<'a, T: ComplexField = f64> {
+    precond: Option<Box<dyn PreconditionerProvider<T> + 'a>>,
     workspace: Option<MemBuffer>,
 }
 
-impl<'a> BicgstabSolver<'a> {
+impl<'a, T: ComplexField> BicgstabSolver<'a, T> {
     /// Construct BiCGSTAB with an optional boxed right-preconditioner provider.
-    pub fn new(precond: Option<Box<dyn PreconditionerProvider + 'a>>) -> Self {
+    pub fn new(precond: Option<Box<dyn PreconditionerProvider<T> + 'a>>) -> Self {
         Self {
             precond,
             workspace: None,
@@ -41,16 +42,16 @@ impl<'a> BicgstabSolver<'a> {
     }
 
     /// Install a provider owned by this BiCGSTAB instance.
-    pub fn with_precond(mut self, provider: impl PreconditionerProvider + 'a) -> Self {
+    pub fn with_precond(mut self, provider: impl PreconditionerProvider<T> + 'a) -> Self {
         self.precond = Some(Box::new(provider));
         self
     }
 }
 
-impl<'a> LinearSolver<'a> for BicgstabSolver<'a> {
+impl<'a, T: ComplexField<Real = f64> + Copy> LinearSolver<'a, T> for BicgstabSolver<'a, T> {
     fn set_precond(
         &mut self,
-        provider: Option<Box<dyn PreconditionerProvider + 'a>>,
+        provider: Option<Box<dyn PreconditionerProvider<T> + 'a>>,
     ) -> Result<(), StepError> {
         self.precond = provider;
         Ok(())
@@ -62,17 +63,17 @@ impl<'a> LinearSolver<'a> for BicgstabSolver<'a> {
 
     fn solve(
         &mut self,
-        lin_sys: LinearSystem<'_>,
-        rhs: MatRef<'_, f64>,
-        solution: MatMut<'_, f64>,
+        wop_sys: LinearSystemWop<'_, T>,
+        rhs: MatRef<'_, T>,
+        solution: MatMut<'_, T>,
         options: &LinearSolverOptions,
     ) -> Result<LinearSolveStats, StepError> {
-        let precond = prepare_precond(&mut self.precond, lin_sys, rhs, solution.as_ref(), options)?;
+        let precond = prepare_precond(&mut self.precond, wop_sys, rhs, solution.as_ref(), options)?;
         let identity = IdentityPrecond { dim: rhs.nrows() };
         let right = LinOpRef(precond.unwrap_or(&identity));
-        let w_op = LinOpRef(lin_sys.w_op);
+        let wop = LinOpRef(wop_sys.wop);
         let par = faer::get_global_parallelism();
-        let req = bicgstab_scratch(identity, &right, &w_op, rhs.ncols(), par);
+        let req = bicgstab_scratch(identity, &right, &wop, rhs.ncols(), par);
         let workspace = self.workspace.get_or_insert_with(|| MemBuffer::new(req));
         if !MemStack::new(workspace).can_hold(req) {
             *workspace = MemBuffer::new(req);
@@ -91,7 +92,7 @@ impl<'a> LinearSolver<'a> for BicgstabSolver<'a> {
             solution,
             identity,
             right,
-            w_op,
+            wop,
             rhs,
             params,
             |_| full_iterations += 1,
@@ -124,7 +125,7 @@ impl<'a> LinearSolver<'a> for BicgstabSolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linear_solver::{LinearSolveKind, Shift};
+    use crate::linear_solver::{LinearSolveKind, WopCoeffs};
 
     #[test]
     fn nonsymmetric_solve_honors_budget_and_reports_unpreconditioned_residual() {
@@ -132,14 +133,14 @@ mod tests {
         let expected = faer::mat![[1.0], [-2.0], [1.0]];
         let rhs = &a * &expected;
         let x = Mat::zeros(3, 1);
-        let lin_sys = LinearSystem {
-            w_op: &a,
+        let wop_sys = LinearSystemWop {
+            wop: &a,
             t: 0.0,
             x: x.as_ref(),
-            shift: Shift::JACOBIAN,
+            wop_coeffs: WopCoeffs::JACOBIAN,
             kind: LinearSolveKind::Newton { iteration: 1 },
         };
-        let mut solver = BicgstabSolver::default();
+        let mut solver = BicgstabSolver::<f64>::default();
         let mut options = LinearSolverOptions {
             max_iters: 1,
             rtol: 1e-12,
@@ -147,7 +148,7 @@ mod tests {
         };
         let mut solution = Mat::zeros(3, 1);
         let err = solver
-            .solve(lin_sys, rhs.as_ref(), solution.as_mut(), &options)
+            .solve(wop_sys, rhs.as_ref(), solution.as_mut(), &options)
             .unwrap_err();
         assert_eq!(err.error_code, 2);
         assert!(err.msg.contains("BiCGSTAB"));
@@ -155,7 +156,7 @@ mod tests {
         options.max_iters = 10;
         solution.fill(0.0);
         let stats = solver
-            .solve(lin_sys, rhs.as_ref(), solution.as_mut(), &options)
+            .solve(wop_sys, rhs.as_ref(), solution.as_mut(), &options)
             .unwrap();
         let residual = (&rhs - &a * &solution).norm_l2();
         assert!(residual <= options.target(rhs.norm_l2()));
@@ -167,13 +168,13 @@ mod tests {
         options.rtol = 0.0;
         options.atol = 1e-8;
         let stats = solver
-            .solve(lin_sys, rhs.as_ref(), solution.as_mut(), &options)
+            .solve(wop_sys, rhs.as_ref(), solution.as_mut(), &options)
             .unwrap();
         assert_eq!(stats.iterations, 0);
         assert_eq!(stats.operator_products, 1);
         assert!(stats.residual_norm > 0.0 && stats.residual_norm < options.atol);
         let zero = solver
-            .solve(lin_sys, x.as_ref(), solution.as_mut(), &options)
+            .solve(wop_sys, x.as_ref(), solution.as_mut(), &options)
             .unwrap();
         assert_eq!(zero.operator_products, 0);
     }

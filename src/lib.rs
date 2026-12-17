@@ -32,6 +32,7 @@
 //! | [`matexp_pade`] | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
 //! | [`matexp_taylor`] | Taylor series | small dense matrices, real or complex |
 //! | [`matexp_cauchy`] | Contour integral (CRAM, parabolic contour) via partial fractions | real dense matrices with spectrum near the negative real axis |
+//! | [`matexp_operator::pfd`] | CRAM or parabolic contour with preconditioned complex solves | real sparse or matrix-free operators |
 //! | [`matexp_krylov`] | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
 //! | [`matexp_leja`] | Leja interpolation with divided differences | large sparse or matrix-free operators |
 //!
@@ -186,7 +187,7 @@ pub mod integrator_builder;
 pub mod ode_step_controller;
 pub mod tableau_implicit;
 
-// Matrix-free matrix exponential module
+/// Matrix-free exponential and phi-function methods.
 pub mod matexp_operator;
 
 // Dense matrix exponential module

@@ -179,12 +179,12 @@ where
             &vectors[..2]
         };
         let ks = &[0, 1, 2][..vb.len()];
-        let extended = DynRefExtendedLinOp::new(dt, jac.as_ref(), vb, ks);
+        let extended = DynRefExtendedLinOp::new(dt, jac.as_ref(), vb, ks).with_linearization(t, y0);
 
         // first stage
         let t_2 = t + dt;
         self.expm.apply_prepare(&extended, 1.0, vb, ks, faer::Par::Seq);
-        let y_2 = y0 + self.expm.apply_phi_k_v(&extended, 1.0, vb, ks, faer::Par::Seq);
+        let y_2 = y0 + self.expm.try_apply_phi_k_v(&extended, 1.0, vb, ks, faer::Par::Seq)?;
 
         // nonlinear remainder
         let r_2 = self.remf(
@@ -198,10 +198,8 @@ where
             Some(v.as_ref()),
         );
 
-        // final stage
-        let correction = self.expm.apply_phi_k(
-            &extended.inner_scaled_lop(), 1.0, r_2.as_ref(), 3, faer::Par::Seq,
-        );
+        // Keep dt separate from J so both stages use the same W coefficients per pole.
+        let correction = self.expm.try_apply_phi_k_inner(&extended, r_2.as_ref(), 3, faer::Par::Seq)?;
         let y_new = y_2.as_ref() + 2. * dt * correction;
 
         // embedded error estimate
@@ -244,6 +242,7 @@ where
     }
 
     fn reset_ic(&mut self, t0: Self::TimeType, y0: Self::SysStateType) {
+        self.expm.reset();
         self.y_hist.clear();
         self.y_hist.push_front(y0);
         self.t = t0;

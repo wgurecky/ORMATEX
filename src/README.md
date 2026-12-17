@@ -2,8 +2,8 @@
 
 **O**ak **R**idge **MAT**rix **EX**ponential tools.
 
-ORMATEX computes the matrix exponential `exp(A \Delta t)`, its action on a vector
-`exp(A \Delta t) v0`, and the related phi-functions
+ORMATEX computes the matrix exponential `exp(\Delta t A)`, its action on a vector
+`exp(\Delta t A) v0`, and the related phi-functions
 
 ```text
 phi_0(z) = exp(z),    phi_{k+1}(z) = (phi_k(z) - 1/k!) / z
@@ -38,6 +38,7 @@ Full API documentation, with rendered math, is on
 | [`matexp_pade`](https://docs.rs/ormatex/latest/ormatex/matexp_pade/) | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
 | [`matexp_taylor`](https://docs.rs/ormatex/latest/ormatex/matexp_taylor/) | Taylor series | small dense matrices, real or complex |
 | [`matexp_cauchy`](https://docs.rs/ormatex/latest/ormatex/matexp_cauchy/) | Contour integral (CRAM, parabolic contour) via partial fractions | real dense matrices with spectrum near the negative real axis |
+| `matexp_operator::pfd` | CRAM or parabolic contour with preconditioned complex solves | real sparse or matrix-free operators |
 | [`matexp_krylov`](https://docs.rs/ormatex/latest/ormatex/matexp_krylov/) | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
 | [`matexp_leja`](https://docs.rs/ormatex/latest/ormatex/matexp_leja/) | Leja interpolation with divided differences | large sparse or matrix-free operators |
 
@@ -161,19 +162,10 @@ solver.set_precond(None).unwrap();
 `set_lin_solver` installs a complete backend, including its own preconditioner.
 `set_precond` only changes the current backend's provider. Custom solvers that
 do not support external providers return an error rather than switching to GMRES.
-
 For state-dependent preconditioning, implement `PreconditionerProvider::prepare`.
-The provider can reuse factors between solves and returns a borrowed inverse action
-that stays fixed during one GMRES solve. `LinearSystem::w_op` applies the shifted
-operator `W = shift.mass * M + shift.jacobian * J`. The system also supplies the
-signed coefficients, time, state, and solve kind. Explicit stages
-with a mass matrix request a mass solve. Use `reset_ic` when switching problems to
-invalidate caches.
 
 For a Krylov method whose workspace does not grow with the iteration budget,
-select faer's BiCGSTAB. The implicit builder accepts `with_lin_solver` and
-`with_precond` in either order. It installs the provider last, overriding any
-provider configured directly on the backend.
+select faer's BiCGSTAB.
 
 ```rust
 use ormatex::linear_solver::BicgstabSolver;
@@ -184,26 +176,6 @@ let mut solver = ImplicitIntegratorBuilder::new(0.0, y0.as_ref(), ImplicitMethod
     .with_precond(FixedPrecond(&inverse))
     .build().unwrap();
 ```
-
-Use `BicgstabSolver::default()` alone for an unpreconditioned solve. Python callers
-can pass `lin_solver="bicgstab"` to `integrate` for implicit `_rs` methods
-(`"gmres"` is the default). Set `tol_lin_abs` (default `0.0`) and `tol_lin_rel`
-(default `1e-8`) to control the linear residual target
-`max(tol_lin_abs, tol_lin_rel * ||rhs||_2)`. The older `tol_lin` keyword is used
-only when `tol_lin_rel` is absent. `tol_nlin` controls Newton convergence separately.
-Both built-in solvers and custom `LinearSolver<'a>` implementations handle Newton
-and mass solves; tolerances and iteration limits are in `NewtonOptions::linear`.
-
-### Borrowing discretization data
-
-A provider may borrow a mesh or discretization while owning its numerical factors.
-For example, in a SEMMOA-style model, `RadSystem2D<'a>` and `RadBlockJacobi<'a>`
-can both store `problem: &'a SEMProblem<2, QuadMesh>`. An application method
-`sys.block_jacobi_precond()` returns the provider by value. The problem must
-outlive the solver, but the `LinearSystem<'_>` state is only borrowed during setup.
-For a mass-normalized RHS `-M^-1 F`, use the diagonal of `-M^-1 F_y` and the
-identity shift. The [borrowed provider test](../tests/test_solver_configuration.rs)
-shows a complete example, including BDF2's change of shift after startup.
 
 ## Optional performance profiling
 
@@ -227,14 +199,6 @@ reset_perflog();
 }
 print_perflog();
 ```
-
-Use `perflog!("leja.iteration", count = 2)` to time a conjugate pair once and
-count two polynomial terms. The average is total elapsed time per term.
-Use `perfcount!("iterations", n)` to count events without timing them. Use constant string
-labels; matching timers and matching counters aggregate across threads and call
-sites. Times include nested work, so rows should not be summed. For consistent
-results, read `ormatex::logger::perflog_snapshot()` or reset between runs after
-all workers have finished.
 
 ## References
 

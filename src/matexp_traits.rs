@@ -25,7 +25,7 @@
 //! [`DensePhikvEvaluator`] is implemented by methods acting on a dense matrix
 //! `A` (Pade, Taylor, Cauchy contour integral, ...), while
 //! [`LinOpPhikvEvaluator`] is implemented by matrix-free methods acting on a
-//! linear operator (Krylov, Leja, ...). [`PhikvStatus`] describes the
+//! linear operator (Krylov, Leja, PFD). [`PhikvStatus`] describes the
 //! convergence status of an iterative evaluation.
 //!
 //! # References
@@ -35,7 +35,7 @@
 //! * M. Caliari, F. Cassini, F. Zivcovich, "BAMPHI: Chebyshev and rational
 //!   approximations of phi-functions applied to vectors", J. Comput. Appl.
 //!   Math. 423 (2023) 114973.
-use crate::ode_sys::DynRefExtendedLinOp;
+use crate::ode_sys::{DynRefExtendedLinOp, ScaledLinOp, StepError};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use faer::Par;
@@ -170,6 +170,50 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
 /// projected matrix; these implementations do not currently use the per-call
 /// `par` argument.
 pub trait LinOpPhikvEvaluator<T: ComplexField = f64> {
+    /// Fallible counterpart of [`Self::apply_phi_k_v`]. Integrators use this
+    /// after preparation so a failed linear solve can reject a proposed step.
+    fn try_apply_phi_k_v(
+        &mut self,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
+        vb: &[MatRef<'_, T>],
+        ks: &[usize],
+        par: Par,
+    ) -> Result<Mat<T>, StepError> {
+        Ok(self.apply_phi_k_v(ext_a_dt, tau, vb, ks, par))
+    }
+
+    /// Fallible counterpart of [`Self::apply_phi_k`].
+    fn try_apply_phi_k(
+        &mut self,
+        a_dt: &dyn LinOp<T>,
+        tau: f64,
+        v: MatRef<T>,
+        k: usize,
+        par: Par,
+    ) -> Result<Mat<T>, StepError> {
+        Ok(self.apply_phi_k(a_dt, tau, v, k, par))
+    }
+
+    /// Evaluate a correction on the same scaled Jacobian as a previous stage.
+    /// The default uses the single-vector path. Shifted solvers can instead
+    /// use the original Jacobian, step size and linearization separately.
+    fn try_apply_phi_k_inner(
+        &mut self,
+        ext: &DynRefExtendedLinOp,
+        v: MatRef<T>,
+        k: usize,
+        par: Par,
+    ) -> Result<Mat<T>, StepError>
+    where
+        for<'op> ScaledLinOp<'op>: LinOp<T>,
+    {
+        self.try_apply_phi_k(&ext.inner_scaled_lop(), 1.0, v, k, par)
+    }
+
+    /// Invalidate numerical state (including preconditioners) on integrator reset.
+    fn reset(&mut self) {}
+
     /// Evaluates a linear combination of phi-function vector products.
     ///
     /// Computes

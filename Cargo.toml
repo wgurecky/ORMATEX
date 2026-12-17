@@ -20,7 +20,7 @@ keywords = ["matrix-exponential", "ode", "krylov", "numerics", "integration"]
 categories = ["mathematics", "science"]
 include = [
     "/src/**",
-    "/examples/*.rs",
+    "/examples/**/*.rs",
     "/tests/*.rs",
     "/tests/test_data/**",
     "/LICENSE.txt",

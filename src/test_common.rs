@@ -15,7 +15,7 @@
  */
 //! Test and example helpers: small ODE systems (quadratic, Lotka-Volterra, Bateman) and test matrices.
 use crate::ode_sys::*;
-use crate::ode_utils::{bateman_sys_rhs, lv_sys_jac, lv_sys_rhs};
+use crate::ode_utils::{bateman_sys_jac, bateman_sys_rhs, lv_sys_jac, lv_sys_rhs};
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use rand::rngs::StdRng;
@@ -67,6 +67,29 @@ impl OdeSys for TestLvSys {
     }
     fn fjac(&self, t: f64, x: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
         Box::new(lv_sys_jac(t, x))
+    }
+}
+
+/// Three-species Bateman system with a constant sparse Jacobian.
+pub struct TestBatemanSys {
+    /// Shared by the RHS, Jacobian products and any problem-specific preconditioner.
+    pub jac: SparseColMat<usize, f64>,
+}
+
+impl TestBatemanSys {
+    /// Assemble the five nonzero entries once.
+    pub fn new() -> Self {
+        Self { jac: bateman_sys_jac() }
+    }
+}
+
+impl OdeSys for TestBatemanSys {
+    fn frhs(&self, _: f64, x: MatRef<f64>) -> Mat<f64> {
+        &self.jac * x
+    }
+
+    fn fjac(&self, _: f64, _: MatRef<'_, f64>) -> Box<dyn LinOp<f64> + '_> {
+        Box::new(self.jac.as_ref())
     }
 }
 

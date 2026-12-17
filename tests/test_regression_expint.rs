@@ -1,3 +1,6 @@
+// Copyright(c) 2026 UT-Battelle, LLC
+// SPDX-License-Identifier: Apache-2.0
+
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use ormatex::matexp_krylov::KrylovExpm;

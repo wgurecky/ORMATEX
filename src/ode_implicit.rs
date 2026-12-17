@@ -74,7 +74,7 @@
 //! * Hairer, E. and Wanner, G., "Solving Ordinary Differential Equations II:
 //!   Stiff and Differential-Algebraic Problems", 2nd ed., Springer Series in
 //!   Computational Mathematics 14, Springer, 1996
-use crate::linear_solver::{LinearSolveKind, LinearSolver, LinearSystem, PreconditionerProvider};
+use crate::linear_solver::{LinearSolveKind, LinearSolver, LinearSystemWop, PreconditionerProvider};
 use crate::newton::{NewtonOptions, NewtonSolver};
 use crate::ode_sys::*;
 use crate::perflog;
@@ -147,7 +147,7 @@ fn solve_stage(
             };
             m_dy - Scale(dt_a) * sys.frhs(t, y)
         },
-        |t, y| ShiftedLinOp::new(sys.fjac(t, y), mass, Shift::implicit(dt_a)),
+        |t, y| ShiftedLinOp::new(sys.fjac(t, y), mass, WopCoeffs::implicit(dt_a)),
     )
 }
 
@@ -207,16 +207,16 @@ fn dirk_step(
             match &mass {
                 None => f_i,
                 Some(m) => {
-                    let lin_sys = LinearSystem {
-                        w_op: m.as_ref(),
+                    let wop_sys = LinearSystemWop {
+                        wop: m.as_ref(),
                         t: t_i,
                         x: y_expl.as_ref(),
-                        shift: Shift::MASS,
+                        wop_coeffs: WopCoeffs::MASS,
                         kind: LinearSolveKind::Mass,
                     };
                     let mut derivative = Mat::zeros(f_i.nrows(), 1);
                     newton
-                        .solve_linear(lin_sys, f_i.as_ref(), derivative.as_mut())
+                        .solve_linear(wop_sys, f_i.as_ref(), derivative.as_mut())
                         .map_err(|mut err| {
                             err.msg = format!("mass matrix solve failed: {err}");
                             err
@@ -530,7 +530,7 @@ mod test_implicit {
     struct PreconditionerRequest {
         time: f64,
         state: [f64; 2],
-        shift: Shift,
+        wop_coeffs: WopCoeffs,
         kind: LinearSolveKind,
     }
 
@@ -541,7 +541,7 @@ mod test_implicit {
         requests: Rc<RefCell<Vec<PreconditionerRequest>>>,
         inverse: Option<faer::diag::Diag<f64>>,
         builds: Rc<Cell<usize>>,
-        previous_shift: Option<Shift>,
+        previous_wop_coeffs: Option<WopCoeffs>,
     }
 
     impl OdeSys for DiagonalMassSys {
@@ -561,30 +561,30 @@ mod test_implicit {
     impl PreconditionerProvider for DiagonalProvider {
         fn prepare(
             &mut self,
-            lin_sys: LinearSystem<'_>,
+            wop_sys: LinearSystemWop<'_>,
         ) -> Result<Option<&dyn Precond<f64>>, StepError> {
-            let LinearSystem {
-                t, x, shift, kind, ..
-            } = lin_sys;
+            let LinearSystemWop {
+                t, x, wop_coeffs, kind, ..
+            } = wop_sys;
             self.requests.borrow_mut().push(PreconditionerRequest {
                 time: t,
                 state: [x[(0, 0)], x[(1, 0)]],
-                shift,
+                wop_coeffs,
                 kind,
             });
-            if self.previous_shift != Some(shift) {
+            if self.previous_wop_coeffs != Some(wop_coeffs) {
                 self.builds.set(self.builds.get() + 1);
                 let inverse = faer::col![
-                    (2.0 * shift.mass - 2.0 * shift.jacobian).recip(),
-                    (8.0 * shift.mass - 32.0 * shift.jacobian).recip(),
+                    (2.0 * wop_coeffs.mass - 2.0 * wop_coeffs.jacobian).recip(),
+                    (8.0 * wop_coeffs.mass - 32.0 * wop_coeffs.jacobian).recip(),
                 ];
                 self.inverse = Some(inverse.into_diagonal());
-                self.previous_shift = Some(shift);
+                self.previous_wop_coeffs = Some(wop_coeffs);
             }
             Ok(self.inverse.as_ref().map(|p| p as &dyn Precond<f64>))
         }
         fn reset(&mut self) {
-            self.previous_shift = None;
+            self.previous_wop_coeffs = None;
         }
     }
 
@@ -616,7 +616,7 @@ mod test_implicit {
     }
 
     #[test]
-    fn providers_are_independent_and_reuse_factors_until_reset_or_shift_change() {
+    fn providers_are_independent_and_reuse_factors_until_reset_or_wop_coeffs_change() {
         let sys = DiagonalMassSys;
         let y0 = faer::mat![[1.0], [1.0]];
         for method in [ImplicitMethod::Bdf1, ImplicitMethod::Sdirk22] {
@@ -652,14 +652,14 @@ mod test_implicit {
         impl LinearSolver<'_> for DiagonalSolve {
             fn solve(
                 &mut self,
-                lin_sys: LinearSystem<'_>,
+                wop_sys: LinearSystemWop<'_>,
                 rhs: MatRef<'_, f64>,
                 mut out: MatMut<'_, f64>,
                 options: &LinearSolverOptions,
             ) -> Result<LinearSolveStats, StepError> {
                 assert_eq!(options.max_iters, 1);
                 assert_eq!(out.norm_max(), 0.0);
-                self.0.borrow_mut().push(lin_sys.kind);
+                self.0.borrow_mut().push(wop_sys.kind);
                 if self.0.borrow().len() == 3 {
                     return Err(StepError {
                         error_code: 77,
@@ -667,11 +667,11 @@ mod test_implicit {
                     });
                 }
                 // For a diagonal operator, W * ones gives its diagonal.
-                let diagonal = apply_linop(lin_sys.w_op, Mat::ones(2, 1).as_ref());
+                let diagonal = apply_linop(wop_sys.wop, Mat::ones(2, 1).as_ref());
                 for i in 0..2 {
                     out[(i, 0)] = rhs[(i, 0)] / diagonal[(i, 0)];
                 }
-                let residual_norm = (rhs - apply_linop(lin_sys.w_op, out.as_ref())).norm_l2();
+                let residual_norm = (rhs - apply_linop(wop_sys.wop, out.as_ref())).norm_l2();
                 Ok(LinearSolveStats {
                     iterations: 1,
                     operator_products: 2,
@@ -756,7 +756,7 @@ mod test_implicit {
         assert_eq!(builds.get(), 2);
 
         // With zero initial data only the explicit mass solve runs. Repeating
-        // it after reset must rebuild even though its shift is unchanged.
+        // it after reset must rebuild even though its W coefficients are unchanged.
         for count in [3, 4] {
             solver.reset_ic(0.0, Mat::zeros(2, 1));
             let step = solver.step(&DiagonalMassSys, 0.25).unwrap();
@@ -796,12 +796,12 @@ mod test_implicit {
             PreconditionerRequest {
                 time: 2.0,
                 state: [1.0, 1.0],
-                shift: Shift::MASS,
+                wop_coeffs: WopCoeffs::MASS,
                 kind: LinearSolveKind::Mass,
             }
         );
         assert_eq!(requests[1].time, 2.25);
-        assert_eq!(requests[1].shift, Shift::implicit(0.125));
+        assert_eq!(requests[1].wop_coeffs, WopCoeffs::implicit(0.125));
         assert_eq!(requests[1].kind, LinearSolveKind::Newton { iteration: 1 });
         assert!((requests[1].state[0] - 0.875).abs() < 1e-12);
         assert!((requests[1].state[1] - 0.5).abs() < 1e-12);
@@ -839,13 +839,13 @@ mod test_implicit {
                 PreconditionerRequest {
                     time: 2.25,
                     state: [1.0, 1.0],
-                    shift: Shift::implicit(dt),
+                    wop_coeffs: WopCoeffs::implicit(dt),
                     kind: LinearSolveKind::Newton { iteration: 1 },
                 },
                 PreconditionerRequest {
                     time: 2.5,
                     state: first_state,
-                    shift: Shift::implicit((2.0 / 3.0) * dt),
+                    wop_coeffs: WopCoeffs::implicit((2.0 / 3.0) * dt),
                     kind: LinearSolveKind::Newton { iteration: 1 },
                 },
             ]
@@ -868,7 +868,7 @@ mod test_implicit {
         };
         let solution = NewtonSolver::new(options)
             .with_lin_solver(GmresSolver::default().with_precond(provider))
-            .solve_sys(&sys, 2.0, x0.as_ref(), Shift::JACOBIAN)
+            .solve_sys(&sys, 2.0, x0.as_ref(), WopCoeffs::JACOBIAN)
             .unwrap();
         assert!(solution.norm_l2() < 1e-12);
         assert_eq!(
@@ -876,7 +876,7 @@ mod test_implicit {
             [PreconditionerRequest {
                 time: 2.0,
                 state: [1.0, 1.0],
-                shift: Shift::JACOBIAN,
+                wop_coeffs: WopCoeffs::JACOBIAN,
                 kind: LinearSolveKind::Newton { iteration: 1 },
             }]
         );

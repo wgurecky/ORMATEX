@@ -2,35 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    LinOpRef, LinearSolveStats, LinearSolver, LinearSolverOptions, LinearSystem,
+    LinOpRef, LinearSolveStats, LinearSolver, LinearSolverOptions, LinearSystemWop,
     PreconditionerProvider, prepare_precond,
 };
 use crate::ode_sys::StepError;
 use faer::prelude::*;
+use faer_traits::ComplexField;
 
 /// GMRES with optional right preconditioning. The default is unpreconditioned.
 #[derive(Default)]
-pub struct GmresSolver<'a> {
-    precond: Option<Box<dyn PreconditionerProvider + 'a>>,
+pub struct GmresSolver<'a, T: ComplexField = f64> {
+    precond: Option<Box<dyn PreconditionerProvider<T> + 'a>>,
 }
 
-impl<'a> GmresSolver<'a> {
+impl<'a, T: ComplexField> GmresSolver<'a, T> {
     /// Construct GMRES with an optional boxed right-preconditioner provider.
-    pub fn new(precond: Option<Box<dyn PreconditionerProvider + 'a>>) -> Self {
+    pub fn new(precond: Option<Box<dyn PreconditionerProvider<T> + 'a>>) -> Self {
         Self { precond }
     }
 
     /// Install a provider owned by this GMRES instance.
-    pub fn with_precond(mut self, provider: impl PreconditionerProvider + 'a) -> Self {
+    pub fn with_precond(mut self, provider: impl PreconditionerProvider<T> + 'a) -> Self {
         self.precond = Some(Box::new(provider));
         self
     }
 }
 
-impl<'a> LinearSolver<'a> for GmresSolver<'a> {
+impl<'a, T: ComplexField<Real = f64> + Copy> LinearSolver<'a, T> for GmresSolver<'a, T> {
     fn set_precond(
         &mut self,
-        provider: Option<Box<dyn PreconditionerProvider + 'a>>,
+        provider: Option<Box<dyn PreconditionerProvider<T> + 'a>>,
     ) -> Result<(), StepError> {
         self.precond = provider;
         Ok(())
@@ -42,15 +43,15 @@ impl<'a> LinearSolver<'a> for GmresSolver<'a> {
 
     fn solve(
         &mut self,
-        lin_sys: LinearSystem<'_>,
-        rhs: MatRef<'_, f64>,
-        solution: MatMut<'_, f64>,
+        wop_sys: LinearSystemWop<'_, T>,
+        rhs: MatRef<'_, T>,
+        solution: MatMut<'_, T>,
         options: &LinearSolverOptions,
     ) -> Result<LinearSolveStats, StepError> {
-        let precond = prepare_precond(&mut self.precond, lin_sys, rhs, solution.as_ref(), options)?;
-        let w_op = LinOpRef(lin_sys.w_op);
+        let precond = prepare_precond(&mut self.precond, wop_sys, rhs, solution.as_ref(), options)?;
+        let wop = LinOpRef(wop_sys.wop);
         let (residual_norm, iterations) = faer_gmres::gmres(
-            w_op,
+            wop,
             rhs,
             solution,
             options.max_iters,

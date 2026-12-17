@@ -53,19 +53,27 @@ pub fn lv_sys_jac(_t: f64, x: MatRef<f64>) -> SparseColMat<usize, f64> {
     jac_sprs
 }
 
-// Bateman
+/// Exact sparse Jacobian of the three-species Bateman decay chain.
+pub fn bateman_sys_jac() -> SparseColMat<usize, f64> {
+    use faer::sparse::Triplet;
+    let [slow, fast, medium] = BATEMAN_RATES;
+    let entries = [
+        Triplet::new(0, 0, -slow),
+        Triplet::new(0, 1, fast),
+        Triplet::new(1, 1, -fast),
+        Triplet::new(1, 2, medium),
+        Triplet::new(2, 2, -medium),
+    ];
+    SparseColMat::try_new_from_triplets(3, 3, &entries).unwrap()
+}
+
+const BATEMAN_RATES: [f64; 3] = [1.0e-3, 1.0e1, 1.0e-1];
+
 /// Linear stiff Bateman-type rhs $x^\prime  = M x$ (test use only), best case for exponential integrators.
 ///
 /// $M$ is upper bidiagonal with diagonal $(-10^{-3}, -10, -10^{-1})$ and superdiagonal $(10, 10^{-1})$.
 pub fn bateman_sys_rhs(_t: f64, x: MatRef<f64>) -> Mat<f64> {
-    // slow decay
-    let lambda_0 = 1.0e-3;
-    // fast decay
-    let lambda_1 = 1.0e1;
-    // med decay
-    let lambda_2 = 1.0e-1;
-    // near stable
-    // let lambda_3 = 1.0e-16;
+    let [lambda_0, lambda_1, lambda_2] = BATEMAN_RATES;
 
     let bat_mat = faer::mat![
         [-lambda_0, lambda_1, 0.],

@@ -27,7 +27,7 @@
 //! $\exp(A \Delta t)$ and $\varphi_k(A \Delta t)$ (as dense matrices or as products with
 //! vectors) using one complex linear solve per pole. The poles are processed
 //! in parallel with rayon (see below). [`gen_cram_expm`] builds the Chebyshev rational
-//! approximation (CRAM) of order 16 and [`gen_parabolic_expm`] builds a
+//! approximation (CRAM) of order 8, 12 or 16 and [`gen_parabolic_expm`] builds a
 //! quadrature on a parabolic contour.
 //!
 //! # Parallelism
@@ -118,7 +118,8 @@ where
         }
     }
 
-    fn order(&self) -> usize {
+    /// Rational approximation order (twice the number of stored poles).
+    pub fn order(&self) -> usize {
         self.theta.nrows() * 2
     }
 
@@ -430,13 +431,13 @@ fn cast_c<T: Float>(m: MatRef<c64>) -> Mat<Complex<T>> {
 ///
 /// Builds a [`CauchyExpm`] from the poles and weights of the Chebyshev
 /// rational approximation method (CRAM) to the exponential on the negative
-/// real axis. Only order 16 is currently available, which uses 8 poles in the
-/// upper half plane. The approximation is best suited to matrices with
+/// real axis. Half the order gives the number of upper-half-plane poles.
+/// The approximation is best suited to matrices with
 /// spectrum near the negative real axis.
 ///
 /// # Arguments
 ///
-/// * `order` - order of the CRAM approximation; must be 16
+/// * `order` - order of the CRAM approximation; must be 8, 12 or 16
 ///
 /// # Returns
 ///
@@ -444,7 +445,7 @@ fn cast_c<T: Float>(m: MatRef<c64>) -> Mat<Complex<T>> {
 ///
 /// # Panics
 ///
-/// Panics if `order` is not 16.
+/// Panics if `order` is not 8, 12 or 16.
 ///
 /// # References
 ///
@@ -456,9 +457,42 @@ where
     T: RealField + Float + Send + Sync,
     Complex<T>: ComplexField<Real = T>,
 {
+    let (theta, alpha, offset) = cram_poles_weights(order);
+    CauchyExpm::new(cast_c(theta.as_ref()).as_ref(), cast_c(alpha.as_ref()).as_ref(), cast_c1(offset))
+}
+
+pub(crate) fn cram_poles_weights(order: usize) -> (Mat<c64>, Mat<c64>, c64) {
+    assert!(matches!(order, 8 | 12 | 16), "supported CRAM orders: 8, 12, 16");
     let mut theta: Mat<c64> = Mat::zeros(order / 2, 1);
     let mut alpha: Mat<c64> = Mat::zeros(order / 2, 1);
-    match order {
+    // CRAM8 and CRAM12: conjugates of ormatex_py/pfd_library/cram_poles.json.
+    let offset = match order {
+        8 => {
+            theta[(0, 0)] = c64::new(-3.40853950146176610, 8.77303456440808382);
+            theta[(1, 0)] = c64::new(0.269490987367508705, 6.08203259270007734);
+            theta[(2, 0)] = c64::new(2.29224914782106737, 3.60077149607712288);
+            theta[(3, 0)] = c64::new(3.22094524505434832, 1.19361960541934420);
+            alpha[(0, 0)] = c64::new(2.81297571618153060e-2, 1.15773845688709361e-2);
+            alpha[(1, 0)] = c64::new(-0.632588053732671685, -0.443923102700155614);
+            alpha[(2, 0)] = c64::new(2.43624073292487386, 3.71675564086061927);
+            alpha[(3, 0)] = c64::new(-1.83177171063292410, -9.52560812994381934);
+            1.17226015561300301e-8
+        }
+        12 => {
+            theta[(0, 0)] = c64::new(-6.99868735600725866, 13.9959160985682356);
+            theta[(1, 0)] = c64::new(-2.23596764992154551, 11.1092957373756551);
+            theta[(2, 0)] = c64::new(0.851707757957444467, 8.50383241086511177);
+            theta[(3, 0)] = c64::new(2.91786925318734580, 6.01734562905977022);
+            theta[(4, 0)] = c64::new(4.20612492770886259, 3.59092059075373449);
+            theta[(5, 0)] = c64::new(4.82749417456394347, 1.19398793773608691);
+            alpha[(0, 0)] = c64::new(8.18433648880640221e-4, -5.81354334504710136e-4);
+            alpha[(1, 0)] = c64::new(-6.85715170211206176e-2, 3.84191387127843370e-2);
+            alpha[(2, 0)] = c64::new(1.31941232501893646, -0.183524206471348733);
+            alpha[(3, 0)] = c64::new(-8.23826225084751229, -2.79619099675825655);
+            alpha[(4, 0)] = c64::new(18.7859932251120796, 20.2372960757015150);
+            alpha[(5, 0)] = c64::new(-11.7993902113121862, -46.4116662090816021);
+            1.57207580286922166e-12
+        }
         16 => {
             // Defines the complex values for CRAM of order 16
             theta[(0, 0)] = c64::new(-10.843917078696988026, 19.277446167181652284);
@@ -478,12 +512,11 @@ where
             alpha[(5, 0)] = c64::new(-1.4793007113557999718, 1.7686588323782937906);
             alpha[(6, 0)] = c64::new(-62.518392463207918892, -11.19039109428322848);
             alpha[(7, 0)] = c64::new(0.041023136835410021273, -0.15743466173455468191);
+            2.1248537104952237488e-16
         }
-        _ => panic!("bad order"),
-    }
-
-    let alpha_0_cram: c64 = c64::new(2.1248537104952237488e-16, 0.);
-    CauchyExpm::new(cast_c(theta.as_ref()).as_ref(), cast_c(alpha.as_ref()).as_ref(), cast_c1(alpha_0_cram))
+        _ => unreachable!(),
+    };
+    (theta, alpha, c64::new(offset, 0.0))
 }
 
 /// Generates a contour integral evaluator on a parabolic contour.
@@ -507,13 +540,18 @@ where
 ///
 /// # Panics
 ///
-/// Panics if `order` is odd.
+/// Panics if `order` is zero or odd.
 pub fn gen_parabolic_expm<T>(order: usize) -> CauchyExpm<T>
 where
     T: RealField + Float + Send + Sync,
     Complex<T>: ComplexField<Real = T>,
 {
-    assert!(order % 2 == 0);
+    let (theta, alpha, offset) = parabolic_poles_weights(order);
+    CauchyExpm::new(cast_c(theta.as_ref()).as_ref(), cast_c(alpha.as_ref()).as_ref(), cast_c1(offset))
+}
+
+pub(crate) fn parabolic_poles_weights(order: usize) -> (Mat<c64>, Mat<c64>, c64) {
+    assert!(order >= 2 && order % 2 == 0, "parabolic order must be positive and even");
     let mut theta: Mat<c64> = Mat::zeros(order / 2, 1);
     let mut theta_out: Mat<c64> = Mat::zeros(order / 2, 1);
     let mut alpha: Mat<c64> = Mat::zeros(order / 2, 1);
@@ -537,8 +575,7 @@ where
         theta_out[(i, 0)] = phi;
     }
 
-    let alpha_0_parabolic: c64 = c64::new(0., 0.);
-    CauchyExpm::new(cast_c(theta_out.as_ref()).as_ref(), cast_c(alpha.as_ref()).as_ref(), cast_c1(alpha_0_parabolic))
+    (theta_out, alpha, c64::new(0., 0.))
 }
 
 #[cfg(test)]

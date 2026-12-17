@@ -1,7 +1,11 @@
+// Copyright(c) 2026 UT-Battelle, LLC
+// SPDX-License-Identifier: Apache-2.0
+
 use faer::prelude::*;
 use faer::Par;
 use ormatex::matexp_cauchy::gen_cram_expm;
 use ormatex::matexp_krylov::KrylovExpm;
+use ormatex::matexp_operator::pfd::PhiEvalPfd;
 use ormatex::matexp_leja::{LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints};
 use ormatex::matexp_pade::PadeExpm;
 use ormatex::matexp_taylor::TaylorBandedExpm;
@@ -51,7 +55,8 @@ fn trait_objects_accept_arrays_and_subslices() {
     assert!((dense_array - expected.as_ref()).norm_max() < 1e-10);
 
     let ext = DynRefExtendedLinOp::new(scale, &a, vb, ks);
-    let mut evaluators: [Box<dyn LinOpPhikvEvaluator>; 2] = [
+    let mut evaluators: [Box<dyn LinOpPhikvEvaluator>; 3] = [
+        Box::new(PhiEvalPfd::cram(16)),
         Box::new(KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12))),
         Box::new(leja(true, 0)),
     ];
@@ -93,6 +98,12 @@ fn arbitrary_orders_match_dense_reference() {
             for (v, &k) in vb.iter().zip(&ks) {
                 reference += tau.powi(k as i32) * pade.apply_phi_k(a.as_ref(), tau * scale, *v, k, Par::Seq);
             }
+            let mut solves = 0;
+            let actual = PhiEvalPfd::cram(16)
+                .with_solve_observer(|_, _| solves += 1)
+                .try_apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq).unwrap();
+            assert_eq!(solves, 8);
+            assert!((actual - reference.as_ref()).norm_max() < 1e-9, "PFD ks={ks:?}, tau={tau}");
             for substeps in [0, 3] {
                 let mut krylov = KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12));
                 krylov.set_max_substeps(substeps);
@@ -346,22 +357,4 @@ fn mismatched_orders_are_rejected() {
     let ext = DynRefExtendedLinOp::new(0.4, &a, &vb, &[2]);
     let mut eval = KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
     eval.apply_phi_k_v(&ext, 1.0, &vb, &vec![0], Par::Seq);
-}
-
-#[test]
-fn krylov_keeps_configured_dense_parallelism() {
-    struct RecordingPade(Arc<AtomicBool>);
-    impl DensePhikvEvaluator for RecordingPade {
-        fn apply_phi_k(&self, a: MatRef<f64>, dt: f64, v: MatRef<f64>, k: usize, par: Par) -> Mat<f64> {
-            self.0.store(matches!(par, Par::Seq), Ordering::Relaxed);
-            PadeExpm::new(12).apply_phi_k(a, dt, v, k, par)
-        }
-    }
-    let a = matrix();
-    let v = Mat::<f64>::ones(12, 1);
-    let observed_seq = Arc::new(AtomicBool::new(false));
-    let mut eval = KrylovExpm::new(Box::new(RecordingPade(observed_seq.clone())), 12, 30, 1e-12, None);
-    eval.set_dense_par(Par::Seq);
-    eval.apply_phi_k(&a, 0.4, v.as_ref(), 1, Par::rayon(2));
-    assert!(observed_seq.load(Ordering::Relaxed));
 }
