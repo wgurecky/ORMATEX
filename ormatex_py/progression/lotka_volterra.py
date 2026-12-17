@@ -112,7 +112,7 @@ class LotkaVolterraNonauto(OdeSplitSys):
         return MatrixLinOp(lop)
 
 
-def main(method='epi3', do_plot=True, autonomous=True):
+def main(method='epi3', phi_method='dense', do_plot=True, autonomous=True):
     # setup lotka voltera system
     t_end = 20.0
     y0 = jnp.array([0.1, 0.2])
@@ -125,7 +125,7 @@ def main(method='epi3', do_plot=True, autonomous=True):
 
     # compute gold solution
     t0 = 0.0
-    dt = 0.001
+    dt = 0.0001
     nsteps = int(t_end/dt)
     tf = dt * nsteps
     step_ctrl = diffrax.ConstantStepSize()
@@ -148,7 +148,7 @@ def main(method='epi3', do_plot=True, autonomous=True):
         lv_sys = gen_sys(autonomous)
 
     # sweep over time step size and integrate
-    dt_list = [0.01, 0.0125, 0.02, 0.025, 0.05, 0.125]
+    dt_list = [0.01, 0.02, 0.05, 0.125, 0.25]
     #dt_list = [0.5*dt for dt in dt_list]
     t_list = []
     y_list = []
@@ -158,7 +158,8 @@ def main(method='epi3', do_plot=True, autonomous=True):
         nsteps = int(t_end/dt)
 
         res = integrate_wrapper.integrate(
-                lv_sys, y0, t0, dt, nsteps, method=method, max_krylov_dim=20, iom=20, tol_fdt=0)
+                lv_sys, y0, t0, dt, nsteps, method=method,
+                phi_method=phi_method, max_krylov_dim=20, iom=20, tol_fdt=0)
         t_res, y_res = res.t_res, res.y_res
         t_res = jnp.asarray(t_res)
         y_res = jnp.asarray(y_res)
@@ -221,11 +222,12 @@ def main(method='epi3', do_plot=True, autonomous=True):
     return err_dt, np.exp(trendf(err_dt[:, 0], popt[0], popt[1])), lb
 
 
-def sweep_methods(autonomous=False):
-    methods = ["epi2_leja_im", "epi3_leja_im", "epi3", "exprb2", "exprb3", "pexprb4", "implicit_euler", "implicit_esdirk3"]
+def sweep_methods(phi_method='dense', autonomous=False):
+    #methods = ["epi2_leja_im", "epi3_leja_im", "epi3", "exprb2", "exprb3", "pexprb4", "implicit_euler", "implicit_esdirk3"]
+    methods = ["epi3", "epi3v", "epi4", "exp3", "exprb3", "etdab2", "etdab3"]
     plt.figure()
     for method in methods:
-        err_dt, err, lb = main(method, do_plot=False, autonomous=autonomous)
+        err_dt, err, lb = main(method, phi_method=phi_method, do_plot=False, autonomous=autonomous)
         plt.scatter(err_dt[:, 0], err_dt[:, 1])
         plt.plot(err_dt[:, 0], err, ls='--', label=lb)
     plt.legend()
@@ -246,13 +248,15 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-method", type=str, default="epi3")
+    parser.add_argument("-phi_method", type=str, default="dense")
     parser.add_argument("-sweep", help="run convergence sweep", action="store_true", default=False)
     parser.add_argument("-nonautonomous", help="run nonautonomous system with external forcing", action="store_true", default=False)
     args = parser.parse_args()
     method = args.method
+    phi_method = args.phi_method
 
     # optionally run sweep over methods
     if args.sweep:
-        sweep_methods(autonomous=(not args.nonautonomous))
+        sweep_methods(phi_method=phi_method, autonomous=(not args.nonautonomous))
     else:
-        main(method, autonomous=(not args.nonautonomous))
+        main(method, phi_method=phi_method, autonomous=(not args.nonautonomous))

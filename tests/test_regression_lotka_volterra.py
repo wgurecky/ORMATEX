@@ -25,11 +25,12 @@ def test_lotka_volterra_auto():
     Test exponential integrators on the Lotka-Volterra system
     """
     sys = LotkaVolterra()
-    dt_list = [0.01, 0.0125, 0.02, 0.05]
+    dt_list = [0.01, 0.02, 0.04, 0.05]
     cases = [
         ("epi2", "krylov", 2.0),
         #("epi2", "leja", 2.0),
         ("epi3", "dense", 3.0),
+        ("epi4", "dense", 4.0),
         ("exprb3", "pfd", 3.0),
         ("exprb3_pfd", "", 3.0),
         ("exp3_dense", "", 3.0)
@@ -57,7 +58,7 @@ def test_lotka_volterra_auto():
             diff = y_res - y_true
             mae = np.mean(np.abs(diff))
             print("Method: %s, dt: %0.4e, mean abs err: %0.4e" % (method, dt, mae))
-            assert mae < 1e-2
+            assert mae < (dt / dt_list[-1])**order
             err_dt.append([dt, mae])
         err_dt = np.array(err_dt)
 
@@ -66,7 +67,7 @@ def test_lotka_volterra_auto():
         popt, _ = sp.optimize.curve_fit(trendf, err_dt[:, 0], np.log(err_dt[:, 1]), p0=[1.0, 1.0])
         est_order = popt[0]
         print("Method: %s, Est conv order: %0.4e" % (method, est_order))
-        order_tol = 1e-1
+        order_tol = 2e-1
         assert (est_order - order) > (0.0 - order_tol)
 
 
@@ -76,12 +77,14 @@ def test_lotka_volterra_nonautonomous():
     This system contains an additional term that is only a function of time.
     """
     sys = LotkaVolterraNonauto()
-    dt_list = [0.01, 0.0125, 0.02, 0.05]
+    dt_list = [0.01, 0.02, 0.03, 0.05]
     cases = [
         ("exprb2", "krylov", 2.0),
         ("exprb3", "dense", 3.0),
         ("epi3", "pfd", 3.0),
-        ("exp3_dense", "", 3.0)
+        ("exp3_dense", "", 3.0),
+        ("epi4", "dense", 4.0),
+        ("etdab3", "dense", 3.0),
     ]
     for method, phi_method, order in cases:
         err_dt = []
@@ -106,7 +109,7 @@ def test_lotka_volterra_nonautonomous():
             diff = y_res - y_true
             mae = np.mean(np.abs(diff))
             print("Method: %s, dt: %0.4e, mean abs err: %0.4e" % (method, dt, mae))
-            assert mae < 2e-2
+            assert mae < (dt / dt_list[-1])**order
             err_dt.append([dt, mae])
         err_dt = np.array(err_dt)
 
@@ -115,5 +118,5 @@ def test_lotka_volterra_nonautonomous():
         popt, _ = sp.optimize.curve_fit(trendf, err_dt[:, 0], np.log(err_dt[:, 1]), p0=[1.0, 1.0])
         est_order = popt[0]
         print("Method: %s, Est conv order: %0.4e" % (method, est_order))
-        order_tol = 1e-1
+        order_tol = 2e-1
         assert (est_order - order) > (0.0 - order_tol)

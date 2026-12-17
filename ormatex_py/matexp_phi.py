@@ -77,8 +77,8 @@ def f_phi_k_inv(z: jax.Array, k: int, eps: float) -> (jax.Array, float):
 
 @partial(jax.jit, static_argnums=(1,2))
 def f_phi_k_ext(z: jax.Array, k: int, return_all: bool=False) -> jax.Array:
-    """
-    Computes phi_k(Z) for dense Z, using the stable but more expensive extension formula
+    r"""
+    Computes \phi_k(Z) for dense Z, using the stable but more expensive extension formula
     """
     N = _validate_args(z, k)
 
@@ -197,19 +197,85 @@ def _validate_args_appl(z: jax.Array, b: jax.Array, k: int):
 
 
 @partial(jax.jit, static_argnums=(2,))
-def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int) -> jax.Array:
+def f_phis_appl(z: jax.Array, b: jax.Array, flip_extension=False) -> jax.Array:
+    r"""
+    Computes \sum_{k=0}^K phi_k(Z)b_k for dense Z and vector [b_k] = b, using an extension formula
     """
-    Computes phi_k(Z)B for dense Z and dense B, using an extension formula
+    N, M, B = _validate_args_appl(z, b, 0)
+    K = M - 1 # the highest k-order is the number of vectors minus one
+
+    if K > 0:
+        if not flip_extension:
+            z_ext = jnp.block(
+                [
+                    [z,                 B[:, K:0:-1]],
+                    [jnp.zeros((K, N)), jnp.eye(K, k=1)],
+                ]
+            )
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            phi_kb = phi_k_ext[:N, -1] + phi_k_ext[:N, :N] @ B[:, 0]
+        else:
+            z_ext = jnp.block(
+                [
+                    [jnp.eye(K, k=-1), jnp.zeros((K, N))],
+                    [B[:, 1:],         z],
+                ]
+            )
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            phi_kb = phi_k_ext[-N:, 0] + phi_k_ext[-N:, -N:] @ B[:, 0]
+    else:
+        phi_kb = (jax.scipy.linalg.expm(z) @ B).reshape(b.shape)
+
+    return phi_kb
+
+
+@partial(jax.jit, static_argnums=(2, 3, 4,))
+def f_phi_k_appl(
+        z: jax.Array,
+        b: jax.Array,
+        k: int,
+        flip_extension=False,
+        return_all=False,
+) -> jax.Array:
+    r"""
+    Computes phi_k(Z)b for dense Z and vector b, using an extension formula.
+
+    Parameters:
+    flip_extension (bool): uses a flipped extension formula, should not affect the result
+    return_all (bool): returns all phi_{k'}(Z)b for k' <= k
     """
     N, M, B = _validate_args_appl(z, b, k)
+    # this works only for a single rhs
+    assert M == 1
 
     if k > 0:
-        z_ext = jnp.block([ [z, B, jnp.zeros((N, (k-1)*M))],
-                            [jnp.zeros(((k-1)*M, N+M)), jnp.eye((k-1)*M)],
-                            [jnp.zeros((M, N+k*M))] ])
-        # phi_k_ext = jax.scipy.linalg.expm(z_ext, max_squarings=20)
-        phi_k_ext = f_phi_k_sq(z_ext, k=0)
-        phi_kb = phi_k_ext[:N,-M:].reshape(b.shape)
+        if not flip_extension:
+            z_ext = jnp.block(
+                [
+                    [z,                 B, jnp.zeros((N, (k-1)))],
+                    [jnp.zeros((k, N)), jnp.eye(k, k=1)],
+                ]
+            )
+            # phi_k_ext = jax.scipy.linalg.expm(z_ext, max_squarings=20)
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            if not return_all:
+                phi_kb = phi_k_ext[:N, -1:].reshape(b.shape)
+            else:
+                exp_z_b = phi_k_ext[:N, :N] @ B
+                phi_kb = jnp.concatenate((exp_z_b, phi_k_ext[:N, -k:]), axis=1)
+        else:
+            z_ext = jnp.block(
+                [
+                    [jnp.eye(k, k=-1),         jnp.zeros((k, N))],
+                    [jnp.zeros((N, (k-1))), B, z],
+                ]
+            )
+            phi_k_ext = f_phi_k_sq(z_ext, k=0)
+            if not return_all:
+                phi_kb = phi_k_ext[-N:, 0].reshape(b.shape)
+            else:
+                exp_z_b = phi_k_ext[-N:, -N:] @ B
+                phi_kb = jnp.concatenate((exp_z_b, phi_k_ext[-N:, k-1::-1]), axis=1)
     else:
         phi_kb = jax.scipy.linalg.expm(z) @ b
 
@@ -217,7 +283,7 @@ def f_phi_k_appl(z: jax.Array, b: jax.Array, k: int) -> jax.Array:
 
 
 class PhiEvaluator_PFD_Dense(eqx.Module):
-    """
+    r"""
     Computes linear combinations of phi-function-vector products of the form
 
     .. math::
@@ -293,6 +359,7 @@ def get_pfd_coeffs(method: str):
     return jnp.asarray(ps), jnp.asarray(cs), c0
 
 
+# obsolete methods:
 @jax.jit
 def f_phi_ks_pfd(z: jax.Array, bs: jax.Array, ks: jax.Array, pfd_coeffs: tuple) -> jax.Array:
     """

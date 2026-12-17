@@ -1,7 +1,21 @@
+##############################################################################
+# Copyright© 2026 UT-Battelle, LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+##############################################################################
 """
-Exponential time integration methods
+Matrix phi-function evaluation strategies.
 """
-
 from __future__ import annotations
 
 import jax
@@ -16,7 +30,12 @@ from functools import partial
 
 from ormatex_py.ode_sys import LinOp
 
-from ormatex_py.matexp_krylov import phi_linop, kiops_fixedsteps
+from ormatex_py.matexp_krylov import (
+    phi_linop,
+    kiops_fixedsteps,
+    unrolled_krylovich,
+)
+
 from ormatex_py.matexp_phi import (
     f_phi_k_sq_all,
     PhiEvaluator_PFD_Dense,
@@ -39,7 +58,7 @@ except ImportError:
 
 class PhiPlan(eqx.Module):
     r"""
-    Provides a plan of
+    Provides a plan of:
 
     - timestep size dt (converted to a jax.Array)
     - local timestep sizes cdt = c*dt (converted to a jax.Array,
@@ -49,6 +68,7 @@ class PhiPlan(eqx.Module):
     to PhiEvaluatorModule at init time.
     """
     dt: jax.Array = eqx.field(converter=jnp.asarray)
+    # TODO: adjust that to take cs (not multiplied by dt), and allow multiple cs per step.
     cdts: jax.Array = eqx.field(converter=jnp.asarray)
     ks: tuple[tuple[int]] = eqx.field(static=True)
 
@@ -88,6 +108,7 @@ class PhiEvaluator():
 
     _valid_methods = {
         "krylov",
+        "krylovich",
         "leja",
         "pfd",
         "pfd_rs",
@@ -118,6 +139,8 @@ class PhiEvaluator():
 
         if self.method == "krylov":
             self.Phi = PhiEvaluatorKrylov(sys_lop, phi_plan=phi_plan, **self.init_kwargs)
+        elif self.method == "krylovich":
+            self.Phi = PhiEvaluatorKrylovich(sys_lop, phi_plan=phi_plan, **self.init_kwargs)
         elif self.method == "leja":
             self.Phi = PhiEvaluatorLeja(sys_lop, phi_plan=phi_plan, **self.init_kwargs)
         elif self.method == "pfd":
@@ -229,6 +252,40 @@ class PhiEvaluatorKrylov(PhiEvaluatorModule):
                     self.max_krylov_dim,
                     self.iom
                 )
+        return result
+
+
+class PhiEvaluatorKrylovich(PhiEvaluatorModule):
+    max_krylov_dim: int
+    iom: int
+
+    def __init__(self, sys_lop, phi_plan=None, **kwargs):
+
+        super().__init__(sys_lop, phi_plan)
+
+        # maximum krylov subspace dimension
+        self.max_krylov_dim = kwargs.get("max_krylov_dim", 100)
+        # incomplete orthogonalization depth for mgs
+        self.iom = kwargs.get("iom", 100)
+
+    def eval_phi(self, k, cdt, b):
+        return self.eval_phis((k,), cdt, (b,))
+
+    def eval_phis(self, ks, cdt, bs):
+        maxk = max(ks)
+        rhs_list = [None] * (maxk + 1)
+        for it, k in enumerate(ks):
+            rhs_list[k] = (
+                bs[it] if rhs_list[k] is None else
+                rhs_list[k] + bs[it]
+            )
+        result = unrolled_krylovich(
+            self.sys_lop,
+            cdt,
+            rhs_list,
+            max_krylov_dim=self.max_krylov_dim,
+            iom=self.iom
+        )
         return result
 
 
@@ -349,7 +406,7 @@ class PhiEvaluatorPFD(PhiEvaluatorModule):
         phi_pfd = PhiEvaluator_PFD_Dense(cdtJ, self.pfd_method)
         return phi_pfd.apply(b, jnp.asarray(k))
 
-    @partial(jax.jit, static_argnames=('ks', ))
+    @jax.jit(static_argnames=('ks', ))
     def eval_phis(self, ks, cdt, bs):
         cdtJ = cdt * self.J
         bs = jnp.stack(bs, axis=1)
@@ -369,20 +426,34 @@ class PhiEvaluatorPFD(PhiEvaluatorModule):
 
 class PhiEvaluatorDense(PhiEvaluatorModule):
     J: jax.Array
+    phiJs_dict: dict[tuple[int, int], jax.Array]
 
     def __init__(self, sys_lop, phi_plan=None, **kwargs):
         super().__init__(sys_lop, phi_plan)
         self.J = self.sys_lop.dense()
+        self.phiJs_dict = {}
+        if phi_plan is not None:
+            cdts = {float(cdtp) for cdtp in phi_plan.cdts}
+            cdt_to_step = {
+                cdt: [
+                    step for step, cdtp in enumerate(phi_plan.cdts) if float(cdtp) == cdt
+                ] for cdt in cdts
+            }
+            for cdt, steps in cdt_to_step.items():
+                max_k = max(max(k for k in phi_plan.ks[step]) for step in steps)
+                cdtJ = cdt * self.J
+                phiJs = f_phi_k_sq_all(cdtJ, max_k)
+                for k, phiJ in enumerate(phiJs):
+                    for step in steps:
+                        self.phiJs_dict[(step, k)] = phiJ
 
-    @partial(jax.jit, static_argnames=('k', ))
+    @jax.jit(static_argnames=('k',))
     def eval_phi(self, k, cdt, b):
         return self.eval_phis((k,), cdt, (b,))
 
-    @partial(jax.jit, static_argnames=('ks', ))
+    @jax.jit(static_argnames=('ks',))
     def eval_phis(self, ks, cdt, bs):
-        # cdtJ = cdt * self.sys_lop.dense()
         cdtJ = cdt * self.J
-
         phiJs = f_phi_k_sq_all(cdtJ, max(ks))
 
         result = jnp.zeros(bs[0].shape)
@@ -391,16 +462,20 @@ class PhiEvaluatorDense(PhiEvaluatorModule):
 
         return result
 
-    @jax.jit(static_argnums=(2,))
+    @jax.jit(static_argnames=('step',))
     def eval_phis_plan(self, bs: jax.Array, step: int):
         ks = self.phi_plan.ks[step]
-        cdt = self.phi_plan.cdts[step]
-        return self.eval_phis(ks, cdt, bs)
+
+        result = jnp.zeros(bs[0].shape)
+        for it, k in enumerate(ks):
+            result += self.phiJs_dict[(step, k)] @ bs[it]
+
+        return result
 
 
 class PhiEvaluatorPFDRS(PhiEvaluatorModule):
     phikv_dense_rs: eqx.Module
-    J: np.array
+    J: np.ndarray
 
     def __init__(self, sys_lop, phi_plan=None, **kwargs):
 
