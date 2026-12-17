@@ -569,9 +569,9 @@ impl PhiEvalKrylov {
     /// Evaluates a linear combination of phi-functions applied to vectors.
     ///
     /// Computes the upper block of $\exp(\tau \tilde A)\tilde v$. If the
-    /// operator was built with scale $t$ and orders $k_j$, this is
+    /// operator was built with scale $\Delta t$ and orders $k_j$, this is
     ///
-    /// $$ \sum_j \tau^{k_j} \varphi_{k_j}(\tau t A) \thinspace v_j $$
+    /// $$ \sum_j \tau^{k_j} \varphi_{k_j}(\tau \Delta t A) \thinspace v_j $$
     ///
     /// using only a single phi-function (matrix exponential) evaluation on an
     /// extended (augmented) linear operator, thus reducing the number of
