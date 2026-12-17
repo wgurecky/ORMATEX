@@ -20,13 +20,13 @@
 //! Adding the real parts of the solutions and the offset for every order-zero
 //! term gives the action of the extended exponential. Combining the forcing
 //! vectors first costs just one solve per pole, independent of the orders.
-//! See [`crate::matexp_cauchy`] for the rational approximations.
+//! See [`crate::matexp_dense::pfd`] for the rational approximations.
 
 use crate::linear_solver::{
     GmresSolver, LinearSolveKind, LinearSolveStats, LinearSolver, LinearSolverOptions,
     LinearSystemWop, WopCoeffs,
 };
-use crate::matexp_cauchy::{cram_poles_weights, parabolic_poles_weights};
+use crate::matexp_dense::pfd::{cram_poles_weights, parabolic_poles_weights};
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::{DynRefExtendedLinOp, StepError};
 use crate::{perfcount, perflog};
@@ -129,7 +129,7 @@ impl LinOp<c64> for ComplexShiftedLinOp<'_> {
 /// problem data for `'a`. Use the fallible `try_apply_*` methods to handle
 /// solver errors. The infallible trait methods panic on failure.
 /// The linear backend controls parallelism; the built-in solvers use Faer's
-/// global parallelism. The default GMRES budget is 100 iterations per pole,
+/// global parallelism. The default GMRES budget is 300 iterations per pole,
 /// with `rtol = 1e-12` and `atol = 0`.
 ///
 /// ```
@@ -173,7 +173,7 @@ impl<'a> PhiEvalPfd<'a> {
             options: LinearSolverOptions {
                 rtol: 1e-12,
                 atol: 0.0,
-                max_iters: 100,
+                max_iters: 300,
             },
             observer: None,
         }

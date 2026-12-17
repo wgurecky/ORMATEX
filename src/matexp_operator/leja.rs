@@ -58,8 +58,8 @@ use csv;
 use statrs::function::factorial;
 use std::cmp::{max, min};
 
-use crate::matexp_taylor::phik_taylor_bidiag;
 use crate::arnoldi::arnoldi_lop_restarted;
+use crate::matexp_dense::taylor::phik_taylor_bidiag;
 use crate::matexp_traits::LinOpPhikvEvaluator;
 use crate::ode_sys::DynRefExtendedLinOp;
 use crate::matexp_operator::taylor::taylor_prefix;
@@ -1085,7 +1085,7 @@ pub fn dd_phi(leja_x: &LejaPoints, shift: f64, scale: f64, h: f64, p: usize, k: 
 /// * Caliari, M., Cassini, F. and Zivcovich, F. "BAMPHI: Matrix-free and
 ///   transpose-free action of linear combinations of phi-functions from
 ///   exponential integrators", J. Comput. Appl. Math. 423 (2023) 114973.
-pub struct LejaPhiEval {
+pub struct PhiEvalLeja {
     /// the leja points
     leja_x: LejaPoints,
     /// the base leja points
@@ -1117,7 +1117,7 @@ pub struct LejaPhiEval {
 }
 
 /// Leja point phi function evaluator
-impl LejaPhiEval {
+impl PhiEvalLeja {
     /// Create a new leja point phi function evaluator.
     ///
     /// The number of prepended zeros is initially 0, the number of substeps is
@@ -1748,7 +1748,7 @@ impl LejaPhiEval {
     }
 }
 
-impl LinOpPhikvEvaluator for LejaPhiEval {
+impl LinOpPhikvEvaluator for PhiEvalLeja {
     fn apply_phi_k_v(
         &mut self,
         ext_a_dt: &DynRefExtendedLinOp,
@@ -2427,7 +2427,7 @@ pub fn complex_diag_leja_phikv_fitted(
         iom,
         spec_saftey_factor.unwrap_or(1.0),
     );
-    let mut leja_phikv_eval = LejaPhiEval::new(
+    let mut leja_phikv_eval = PhiEvalLeja::new(
         lp,
         m,
         1e-21,
@@ -2490,7 +2490,7 @@ pub fn complex_diag_leja_phikv_static(
     assert!(leja_c >= 0.0);
     let lp = LejaPoints::new_from_fn("leja_circle").slice(0, 800);
     let leja_ellipse_adapter = LejaEllipseAdapterStatic::new(leja_a, leja_b, leja_c);
-    let mut leja_phikv_eval = LejaPhiEval::new(
+    let mut leja_phikv_eval = PhiEvalLeja::new(
         lp,
         m,
         1e-21,
@@ -2505,7 +2505,7 @@ pub fn complex_diag_leja_phikv_static(
 }
 
 fn complex_diag_leja_phikv(
-    mut leja_phikv_eval: LejaPhiEval,
+    mut leja_phikv_eval: PhiEvalLeja,
     _dt: f64,
     d_diag_re: ColRef<f64>,
     d_diag_im: ColRef<f64>,
@@ -2565,9 +2565,9 @@ fn complex_diag_leja_phikv(
 #[cfg(test)]
 mod test_matexp_leja {
     use std::time::Instant;
-    use crate::matexp_taylor::phik_taylor_ext;
+    use crate::matexp_dense::taylor::phik_taylor_ext;
     use crate::mat_utils::mat_mat_approx_eq;
-    use crate::matexp_pade::{matexp, phi};
+    use crate::matexp_dense::pade::{matexp, phi};
     use crate::test_common::{gen_test_a, gen_test_b, gen_test_c};
     use assert_approx_eq::assert_approx_eq;
 
@@ -2632,7 +2632,7 @@ mod test_matexp_leja {
         let vb = [v0.as_ref(), v1.as_ref(), v2.as_ref()];
         let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &[0, 1, 2]);
         let (u, _) = ext.get_v(&vb);
-        let eval = LejaPhiEval::new(
+        let _eval = PhiEvalLeja::new(
             LejaPoints::new_from_lib("leja_circle"), 20, 1e-8, "clapm", "dd_taylor",
             false, Box::new(LejaEllipseAdapterStatic::new(-1.0, 0.0, 0.0)),
         );
@@ -2656,7 +2656,7 @@ mod test_matexp_leja {
         let tau: f64 = 0.3;
         let exp = (-tau).exp();
         let expected = 2.0 * exp + 3.0 * (1.0 - exp) + 4.0 * (exp - 1.0 + tau);
-        let mut eval = LejaPhiEval::new(
+        let mut eval = PhiEvalLeja::new(
             LejaPoints::new_from_lib("leja_circle"), 40, 1e-13, "clapm", "dd_taylor",
             false, Box::new(LejaEllipseAdapterStatic::new(-1.0, 0.0, 1.0)),
         );
@@ -2693,7 +2693,7 @@ mod test_matexp_leja {
         // compute the matrix matexp(dt*A)*v using matfree impl
         let lp = LejaPoints::new(vec![], vec![]);
         let leja_ellipse_adapter = LejaEllipseAdapterStatic::new(0., 1.0, 0.);
-        let leja_phikv_eval = LejaPhiEval::new(
+        let leja_phikv_eval = PhiEvalLeja::new(
             lp,
             20,
             1e-8,
@@ -2744,7 +2744,7 @@ mod test_matexp_leja {
             // compute the matexp(dt*A)*v product via leja poly approx
             let leja_ellipse_adapter =
                 LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 0.0, 1e-8, 10, 2, 1.0);
-            let mut leja_phikv_eval = LejaPhiEval::new(
+            let mut leja_phikv_eval = PhiEvalLeja::new(
                 lp.clone(),
                 80,
                 1e-8,
@@ -2784,7 +2784,7 @@ mod test_matexp_leja {
         // setup the phi evaluator
         let leja_ellipse_adapter =
             LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 0.0, 1e-8, 10, 2, 1.0);
-        let mut leja_phikv_eval = LejaPhiEval::new(
+        let mut leja_phikv_eval = PhiEvalLeja::new(
             lp,
             80,
             1e-8,
@@ -2841,7 +2841,7 @@ mod test_matexp_leja {
         let iom = 4;
         let leja_ellipse_adapter =
             LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 0.0, 1e-8, max_arnoldi_iters, iom, 1.0);
-        let mut leja_phikv_eval = LejaPhiEval::new(
+        let mut leja_phikv_eval = PhiEvalLeja::new(
             lp,
             280,
             1e-15,
@@ -2990,7 +2990,7 @@ mod test_matexp_leja {
         // let leja_c = 1.0e-12;
 
         let leja_ellipse_adapter = LejaEllipseAdapterStatic::new(leja_a, leja_b, leja_c);
-        let mut leja_phikv_eval = LejaPhiEval::new(
+        let mut leja_phikv_eval = PhiEvalLeja::new(
             lp,
             max_order,
             leja_tol,

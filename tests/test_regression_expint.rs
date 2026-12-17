@@ -3,11 +3,11 @@
 
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
-use ormatex::matexp_krylov::KrylovExpm;
-use ormatex::matexp_leja::{
-    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints,
+use ormatex::matexp_dense::pade::PadeExpm;
+use ormatex::matexp_operator::krylov::PhiEvalKrylov;
+use ormatex::matexp_operator::leja::{
+    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, PhiEvalLeja,
 };
-use ormatex::matexp_pade::PadeExpm;
 use ormatex::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use ormatex::ode_epirk::EpirkIntegrator;
 use ormatex::ode_exprb::ExprbIntegrator;
@@ -34,20 +34,20 @@ impl OdeSys for ScalarNonautoSys {
     }
 }
 
-fn krylov_evaluator() -> KrylovExpm {
-    KrylovExpm::new(Box::new(PadeExpm::new(12)), 6, 80, 1e-12, Some(2))
+fn krylov_evaluator() -> PhiEvalKrylov {
+    PhiEvalKrylov::new(Box::new(PadeExpm::new(12)), 6, 80, 1e-12, Some(2))
 }
 
-fn leja_evaluator(adaptive: bool, a: f64, b: f64, c: f64) -> LejaPhiEval {
+fn leja_evaluator(adaptive: bool, a: f64, b: f64, c: f64) -> PhiEvalLeja {
     let points = LejaPoints::new_from_lib("leja_circle").slice(0, 160);
-    let adapter: Box<dyn ormatex::matexp_leja::GetSpectrumBounds> = if adaptive {
+    let adapter: Box<dyn ormatex::matexp_operator::leja::GetSpectrumBounds> = if adaptive {
         Box::new(LejaEllipseAdapterArnoldiIOM::new(
             a, b, c, -1.0, 10, 2, 1.05,
         ))
     } else {
         Box::new(LejaEllipseAdapterStatic::new(a, b, c))
     };
-    LejaPhiEval::new(
+    PhiEvalLeja::new(
         points,
         150,
         1e-12,

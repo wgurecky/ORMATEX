@@ -10,8 +10,8 @@ use ormatex::linear_solver::{
     BicgstabSolver, GmresSolver, LinearSolveKind, LinearSolveStats, LinearSolver,
     LinearSolverOptions, LinearSystemWop, PreconditionerProvider, SparseLuPrecond, WopCoeffs,
 };
+use ormatex::matexp_dense::pade::{matexp, phi_ext};
 use ormatex::matexp_operator::pfd::{ComplexShiftedLinOp, PhiEvalPfd};
-use ormatex::matexp_pade::{matexp, phi_ext};
 use ormatex::matexp_traits::LinOpPhikvEvaluator;
 use ormatex::ode_sys::{DynRefExtendedLinOp, OdeSys, StepError};
 use ormatex::test_common::{TestBatemanFdSys, TestBatemanSys, TestLvSys};

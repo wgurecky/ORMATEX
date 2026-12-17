@@ -1,7 +1,6 @@
 /// Demo showing the evaluation the matrix exponential using pade approx
 /// and partial fraction decomposition based methods.
-use ormatex::matexp_cauchy;
-use ormatex::matexp_pade;
+use ormatex::matexp_dense::{pade, pfd};
 
 
 pub fn main() {
@@ -14,11 +13,11 @@ pub fn main() {
 
     // expm(dt*L) with pade approx
     let dt = 1.0;
-    let exp_lmat_pade = matexp_pade::matexp(lmat.as_ref(), dt, faer::Par::Seq);
+    let exp_lmat_pade = pade::matexp(lmat.as_ref(), dt, faer::Par::Seq);
 
     // expm(dt*L) with partial fraction decomposition method
     let order = 24;
-    let matexp_eval = matexp_cauchy::gen_parabolic_expm(order);
+    let matexp_eval = pfd::gen_parabolic_expm(order);
     let exp_lmat_pdf = matexp_eval.matexp_dense_cauchy(lmat.as_ref(), dt, faer::Par::Seq);
 
     // show the results are consistent

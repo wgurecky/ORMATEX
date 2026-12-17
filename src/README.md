@@ -35,12 +35,12 @@ Full API documentation, with rendered math, is on
 
 | Module | Method | Best suited for |
 | ------ | ------ | --------------- |
-| [`matexp_pade`](https://docs.rs/ormatex/latest/ormatex/matexp_pade/) | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
-| [`matexp_taylor`](https://docs.rs/ormatex/latest/ormatex/matexp_taylor/) | Taylor series | small dense matrices, real or complex |
-| [`matexp_cauchy`](https://docs.rs/ormatex/latest/ormatex/matexp_cauchy/) | Contour integral (CRAM, parabolic contour) via partial fractions | real dense matrices with spectrum near the negative real axis |
-| `matexp_operator::pfd` | CRAM or parabolic contour with preconditioned complex solves | real sparse or matrix-free operators |
-| [`matexp_krylov`](https://docs.rs/ormatex/latest/ormatex/matexp_krylov/) | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
-| [`matexp_leja`](https://docs.rs/ormatex/latest/ormatex/matexp_leja/) | Leja interpolation with divided differences | large sparse or matrix-free operators |
+| [`matexp_dense::pade`](https://docs.rs/ormatex/latest/ormatex/matexp_dense/pade/) | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
+| [`matexp_dense::pfd`](https://docs.rs/ormatex/latest/ormatex/matexp_dense/pfd/) | Partial fraction decomposition (CRAM or parabolic contour) | real dense matrices with spectrum near the negative real axis |
+| [`matexp_dense::taylor`](https://docs.rs/ormatex/latest/ormatex/matexp_dense/taylor/) | Taylor series | small dense matrices, real or complex |
+| [`matexp_operator::krylov`](https://docs.rs/ormatex/latest/ormatex/matexp_operator/krylov/) | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
+| [`matexp_operator::leja`](https://docs.rs/ormatex/latest/ormatex/matexp_operator/leja/) | Leja interpolation with divided differences | large sparse or matrix-free operators |
+| [`matexp_operator::pfd`](https://docs.rs/ormatex/latest/ormatex/matexp_operator/pfd/) | CRAM or parabolic contour with preconditioned complex solves | real sparse or matrix-free operators |
 
 The evaluator interfaces are the traits
 [`DensePhikvEvaluator`](https://docs.rs/ormatex/latest/ormatex/matexp_traits/trait.DensePhikvEvaluator.html)
@@ -70,13 +70,13 @@ A time step is proposed with `step` and then committed with `accept_step`.
 Compute `exp(A \Delta t)` for a small dense matrix with the Pade evaluator.
 
 ```rust
-use ormatex::matexp_pade;
+use ormatex::matexp_dense::pade;
 
 // exp(dt * A) for a 2x2 matrix with eigenvalues -1 and -3
 let a = faer::mat![[-2.0, 1.0], [1.0, -2.0]];
 let dt = 0.5;
 // Par::Seq is usually best for matrices of this size
-let e = matexp_pade::matexp(a.as_ref(), dt, faer::Par::Seq);
+let e = pade::matexp(a.as_ref(), dt, faer::Par::Seq);
 
 // exact result: 1/2 * [[e^-0.5 + e^-1.5, e^-0.5 - e^-1.5], [.., ..]]
 let (e1, e3) = ((-0.5_f64).exp(), (-1.5_f64).exp());
@@ -88,7 +88,7 @@ assert!((e[(0, 1)] - 0.5 * (e1 - e3)).abs() < 1e-12);
 
 Integrate the linear system `y' = A y` with the second order EPI2 method, using a
 Krylov evaluator for the phi-function products. The system supplies `f(t, y)`.
-Override `OdeSys::fjac` for an analytic Jacobian instead of finite differences.
+Override `OdeSys::fjac` for an analytic or custom Jacobian instead of finite differences.
 
 ```rust
 use faer::prelude::*;

@@ -738,7 +738,7 @@ mod test_matexp_taylor {
     use super::*;
     use crate::{
         mat_utils::{mat_mat_approx_eq, random_mat_normal},
-        matexp_pade::{matexp, phi_ext},
+        matexp_dense::pade::{matexp, phi_ext},
     };
     use faer::c64;
 

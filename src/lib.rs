@@ -29,12 +29,12 @@
 //!
 //! | Module | Method | Best suited for |
 //! | ------ | ------ | --------------- |
-//! | [`matexp_pade`] | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
-//! | [`matexp_taylor`] | Taylor series | small dense matrices, real or complex |
-//! | [`matexp_cauchy`] | Contour integral (CRAM, parabolic contour) via partial fractions | real dense matrices with spectrum near the negative real axis |
+//! | [`matexp_dense::pade`] | Pade approximation with scaling and squaring (Higham) | small dense matrices, real or complex |
+//! | [`matexp_dense::pfd`] | Partial fraction decomposition (CRAM or parabolic contour) | real dense matrices with spectrum near the negative real axis |
+//! | [`matexp_dense::taylor`] | Taylor series | small dense matrices, real or complex |
+//! | [`matexp_operator::krylov`] | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
+//! | [`matexp_operator::leja`] | Leja interpolation with divided differences | large sparse or matrix-free operators |
 //! | [`matexp_operator::pfd`] | CRAM or parabolic contour with preconditioned complex solves | real sparse or matrix-free operators |
-//! | [`matexp_krylov`] | Krylov subspace (Arnoldi with optional incomplete orthogonalization) | large sparse or matrix-free operators |
-//! | [`matexp_leja`] | Leja interpolation with divided differences | large sparse or matrix-free operators |
 //!
 //! The evaluator interfaces are the traits
 //! [`matexp_traits::DensePhikvEvaluator`] (dense $A$) and
@@ -64,13 +64,13 @@
 //! Compute $\exp(\Delta t A)$ for a small dense matrix with the Pade evaluator.
 //!
 //! ```
-//! use ormatex::matexp_pade;
+//! use ormatex::matexp_dense::pade;
 //!
 //! // exp(dt * A) for a 2x2 matrix with eigenvalues -1 and -3
 //! let a = faer::mat![[-2.0, 1.0], [1.0, -2.0]];
 //! let dt = 0.5;
 //! // Par::Seq is usually best for matrices of this size
-//! let e = matexp_pade::matexp(a.as_ref(), dt, faer::Par::Seq);
+//! let e = pade::matexp(a.as_ref(), dt, faer::Par::Seq);
 //!
 //! // exact result: 1/2 * [[e^-0.5 + e^-1.5, e^-0.5 - e^-1.5], [.., ..]]
 //! let (e1, e3) = ((-0.5_f64).exp(), (-1.5_f64).exp());
@@ -170,11 +170,8 @@ pub mod arnoldi;
 pub mod linear_solver;
 pub mod logger;
 pub mod mat_utils;
-pub mod matexp_cauchy;
-pub mod matexp_krylov;
-pub mod matexp_leja;
-pub mod matexp_pade;
-pub mod matexp_taylor;
+pub mod matexp_dense;
+pub mod matexp_operator;
 pub mod matexp_traits;
 pub mod newton;
 pub mod ode_epirk;
@@ -186,12 +183,6 @@ pub mod ode_traits;
 pub mod integrator_builder;
 pub mod ode_step_controller;
 pub mod tableau_implicit;
-
-/// Matrix-free exponential and phi-function methods.
-pub mod matexp_operator;
-
-// Dense matrix exponential module
-pub mod matexp_dense;
 
 // for testing only
 pub mod ode_utils;

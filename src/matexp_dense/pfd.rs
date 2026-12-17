@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-//! Contour integral (Cauchy) matrix exponential and phi-function evaluation for dense faer matrices.
+//! Partial fraction decomposition (PFD) for matrix exponentials and phi-functions on dense faer matrices.
 //!
 //! The matrix exponential and phi-functions are approximated by a quadrature
 //! of the Cauchy integral
@@ -581,7 +581,7 @@ pub(crate) fn parabolic_poles_weights(order: usize) -> (Mat<c64>, Mat<c64>, c64)
 #[cfg(test)]
 mod test_matexp_cauchy {
     use crate::mat_utils::mat_mat_approx_eq;
-    use crate::matexp_pade::{matexp, phi_ext};
+    use crate::matexp_dense::pade::{matexp, phi_ext};
 
     // bring everything from above (parent) module into scope
     use super::*;

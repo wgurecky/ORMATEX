@@ -3,15 +3,16 @@
 
 use faer::prelude::*;
 use faer::Par;
-use ormatex::matexp_cauchy::gen_cram_expm;
-use ormatex::matexp_krylov::KrylovExpm;
+use ormatex::matexp_dense::pade::PadeExpm;
+use ormatex::matexp_dense::pfd::gen_cram_expm;
+use ormatex::matexp_dense::taylor::TaylorBandedExpm;
+use ormatex::matexp_operator::krylov::PhiEvalKrylov;
+use ormatex::matexp_operator::leja::{
+    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, PhiEvalLeja,
+};
 use ormatex::matexp_operator::pfd::PhiEvalPfd;
-use ormatex::matexp_leja::{LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints};
-use ormatex::matexp_pade::PadeExpm;
-use ormatex::matexp_taylor::TaylorBandedExpm;
 use ormatex::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use ormatex::ode_sys::DynRefExtendedLinOp;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 fn matrix() -> Mat<f64> {
     Mat::from_fn(12, 12, |i, j| {
@@ -22,9 +23,9 @@ fn matrix() -> Mat<f64> {
     })
 }
 
-fn leja(reuse: bool, substeps: usize) -> LejaPhiEval {
+fn leja(reuse: bool, substeps: usize) -> PhiEvalLeja {
     let adapter = LejaEllipseAdapterArnoldiIOM::new(-2.0, 0.0, 1.0, 1e-8, 8, 8, 1.1);
-    let mut eval = LejaPhiEval::new(
+    let mut eval = PhiEvalLeja::new(
         LejaPoints::new_from_lib("leja_circle").slice(0, 180),
         160, 1e-13, "clapm", "dd_taylor", reuse, Box::new(adapter),
     );
@@ -57,7 +58,7 @@ fn trait_objects_accept_arrays_and_subslices() {
     let ext = DynRefExtendedLinOp::new(scale, &a, vb, ks);
     let mut evaluators: [Box<dyn LinOpPhikvEvaluator>; 3] = [
         Box::new(PhiEvalPfd::cram(16)),
-        Box::new(KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12))),
+        Box::new(PhiEvalKrylov::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12))),
         Box::new(leja(true, 0)),
     ];
     for eval in &mut evaluators {
@@ -105,11 +106,11 @@ fn arbitrary_orders_match_dense_reference() {
             assert_eq!(solves, 8);
             assert!((actual - reference.as_ref()).norm_max() < 1e-9, "PFD ks={ks:?}, tau={tau}");
             for substeps in [0, 3] {
-                let mut krylov = KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12));
+                let mut krylov = PhiEvalKrylov::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12));
                 krylov.set_max_substeps(substeps);
                 let actual = krylov.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
                 assert!((actual - reference.as_ref()).norm_max() < 1e-9, "Krylov ks={ks:?}, tau={tau}, substeps={substeps}");
-                let mut banded = KrylovExpm::new(
+                let mut banded = PhiEvalKrylov::new(
                     Box::new(TaylorBandedExpm::new(16, 1, 1)), 12, 30, 1e-12, Some(2),
                 );
                 banded.set_max_substeps(substeps);
@@ -179,7 +180,7 @@ fn leja_dd_phi_reuses_fractional_substep_prefix() {
     let dt = 0.8;
     let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
     let adapter = LejaEllipseAdapterArnoldiIOM::new(-2.0, 0.0, 1.0, 1e-8, 8, 8, 1.1);
-    let mut eval = LejaPhiEval::new(
+    let mut eval = PhiEvalLeja::new(
         LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "clapm", "dd_phi",
         true, Box::new(adapter),
     );
@@ -249,7 +250,7 @@ fn leja_handles_short_polynomials_and_manual_zero_prefixes() {
     assert!((actual - expected.as_ref()).norm_max() < 1e-8);
 
     for points in ["leja_real", "leja_circle"] {
-        let mut eval = LejaPhiEval::new(
+        let mut eval = PhiEvalLeja::new(
             LejaPoints::new_from_lib(points).slice(0, 100), 80, 1e-13, "clapm", "dd_taylor",
             false, Box::new(LejaEllipseAdapterStatic::new(-2.0, 0.0, 1.0)),
         );
@@ -258,7 +259,7 @@ fn leja_handles_short_polynomials_and_manual_zero_prefixes() {
         assert!((actual - expected.as_ref()).norm_max() < 1e-8, "points={points}");
     }
 
-    let mut degenerate = LejaPhiEval::new(
+    let mut degenerate = PhiEvalLeja::new(
         LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "clapm", "dd_taylor",
         false, Box::new(LejaEllipseAdapterStatic::new(-1.0, -1.0, 0.0)),
     );
@@ -327,7 +328,7 @@ fn repeated_orders_can_cancel() {
     let vb = vec![v.as_ref(), minus_v.as_ref()];
     let ks = vec![2, 2];
     let ext = DynRefExtendedLinOp::new(0.4, &a, &vb, &ks);
-    let mut krylov = KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
+    let mut krylov = PhiEvalKrylov::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
     assert!(krylov.apply_phi_k_v(&ext, 1.0, &vb, &ks, Par::Seq).norm_max() < 1e-12);
     let mut eval = leja(true, 0);
     eval.apply_prepare(&ext, 1.0, &vb, &ks, Par::Seq);
@@ -355,6 +356,6 @@ fn mismatched_orders_are_rejected() {
     let v = Mat::<f64>::ones(12, 1);
     let vb = vec![v.as_ref()];
     let ext = DynRefExtendedLinOp::new(0.4, &a, &vb, &[2]);
-    let mut eval = KrylovExpm::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
+    let mut eval = PhiEvalKrylov::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
     eval.apply_phi_k_v(&ext, 1.0, &vb, &vec![0], Par::Seq);
 }

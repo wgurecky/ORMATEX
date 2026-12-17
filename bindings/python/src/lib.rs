@@ -47,9 +47,11 @@ use std::fmt;
 
 use ormatex_core::arnoldi::arnoldi_lop;
 use ormatex_core::logger::init_logger;
-use ormatex_core::matexp_cauchy;
-use ormatex_core::matexp_leja::{complex_diag_leja_phikv_fitted, complex_diag_leja_phikv_static};
-use ormatex_core::matexp_pade::{phi_ext, PadeExpm};
+use ormatex_core::matexp_dense::pade::{phi_ext, PadeExpm};
+use ormatex_core::matexp_dense::pfd;
+use ormatex_core::matexp_operator::leja::{
+    complex_diag_leja_phikv_fitted, complex_diag_leja_phikv_static,
+};
 use ormatex_core::matexp_traits::DensePhikvEvaluator;
 use ormatex_core::newton::NewtonOptions;
 use ormatex_core::linear_solver::BicgstabSolver;
@@ -537,7 +539,7 @@ fn arnoldi_rs<'py>(
 
 /// Leja point evaluation of $\varphi_k(\Delta t D) v$ for a diagonal complex matrix $D$ with static spectrum bounds.
 ///
-/// Wraps [`ormatex_core::matexp_leja::complex_diag_leja_phikv_static`]; see it for details.
+/// Wraps [`ormatex_core::matexp_operator::leja::complex_diag_leja_phikv_static`]; see it for details.
 ///
 /// # Arguments
 ///
@@ -605,7 +607,7 @@ fn complex_diag_leja_phikv_static_rs<'py>(
 
 /// Leja point evaluation of $\varphi_k(\Delta t D) v$ for a diagonal complex matrix $D$ with spectrum bounds fitted by Arnoldi iteration.
 ///
-/// Wraps [`ormatex_core::matexp_leja::complex_diag_leja_phikv_fitted`]; see it for details.
+/// Wraps [`ormatex_core::matexp_operator::leja::complex_diag_leja_phikv_fitted`]; see it for details.
 ///
 /// # Arguments
 ///
@@ -711,8 +713,8 @@ impl DensePhikvEvalRs {
     #[new]
     pub fn new(method: String, order: usize) -> Self {
         let evaluator: Box<dyn DensePhikvEvaluator> = match method.as_str() {
-            "cram" | "cram_16" => Box::new(matexp_cauchy::gen_cram_expm(order)),
-            "parabolic" => Box::new(matexp_cauchy::gen_parabolic_expm(order)),
+            "cram" | "cram_16" => Box::new(pfd::gen_cram_expm(order)),
+            "parabolic" => Box::new(pfd::gen_parabolic_expm(order)),
             // pade is default
             _ => Box::new(PadeExpm::new(order)),
         };

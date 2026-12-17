@@ -3,9 +3,9 @@
 
 use faer::prelude::*;
 use ormatex::mat_utils::mat_mat_approx_eq;
-use ormatex::matexp_krylov::KrylovExpm;
-use ormatex::matexp_leja::*;
-use ormatex::matexp_pade::PadeExpm;
+use ormatex::matexp_dense::pade::PadeExpm;
+use ormatex::matexp_operator::krylov::PhiEvalKrylov;
+use ormatex::matexp_operator::leja::*;
 use ormatex::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use ormatex::ode_sys::DynRefExtendedLinOp;
 use std::fs::File;
@@ -101,7 +101,7 @@ fn _case_s3_phikv(krylov_reuse: bool, k: usize) {
     // Setup Arnoldi-based spectrum estimation
     let leja_ellipse_adapter = LejaEllipseAdapterArnoldiIOM::new(-1.0, 0.0, 1.0, 1e-8, 24, 2, 1.05);
 
-    let mut leja_eval = LejaPhiEval::new(
+    let mut leja_eval = PhiEvalLeja::new(
         lp,
         400,
         1e-16,
@@ -157,7 +157,7 @@ fn _case_s3_phikv(krylov_reuse: bool, k: usize) {
     let tol = 1e-12;
     let m = 80;
     let krylov_dim_max = 400;
-    let mut krylov_phikv_eval = KrylovExpm::new(expmv, m, krylov_dim_max, tol, Some(iom));
+    let mut krylov_phikv_eval = PhiEvalKrylov::new(expmv, m, krylov_dim_max, tol, Some(iom));
 
     // Apply phi_0 using Krylov method
     let krylov_phikv: Mat<f64> = krylov_phikv_eval.apply_phi_k_v(&ext_jac_lo, 1.0, &vb_vec, &ks, faer::Par::Seq);

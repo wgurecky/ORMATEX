@@ -2,10 +2,9 @@
 //! Run with `cargo run --release --example ex_sys_1` (add `--features plot` for SVG).
 //! Add `--features perflog` for a performance summary.
 use ormatex::integrator_builder::{
-    DenseExpmMethod, ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
+    ExponentialIntegratorBuilder, ExponentialMethod, KrylovOptions,
 };
 use ormatex::logger::{init_logger, print_perflog};
-use ormatex::perflog;
 use ormatex::test_common::TestLvFdSys;
 
 // optional deps for plotting

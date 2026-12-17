@@ -54,13 +54,13 @@ use std::str::FromStr;
 use faer::prelude::*;
 use faer::Par;
 
-use crate::matexp_cauchy;
-use crate::matexp_krylov::KrylovExpm;
-use crate::matexp_leja::{
-    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPhiEval, LejaPoints,
+use crate::matexp_dense::pade::PadeExpm;
+use crate::matexp_dense::pfd;
+use crate::matexp_dense::taylor::{TaylorExpm, TaylorBandedExpm};
+use crate::matexp_operator::krylov::PhiEvalKrylov;
+use crate::matexp_operator::leja::{
+    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, PhiEvalLeja,
 };
-use crate::matexp_pade::PadeExpm;
-use crate::matexp_taylor::{TaylorExpm, TaylorBandedExpm};
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use crate::ode_epirk::EpirkIntegrator;
 use crate::ode_exprb::ExprbIntegrator;
@@ -365,15 +365,15 @@ impl KrylovOptions {
         Ok(())
     }
 
-    fn evaluator(&self) -> KrylovExpm {
+    fn evaluator(&self) -> PhiEvalKrylov {
         let dense: Box<dyn DensePhikvEvaluator> = match self.dense_method {
             DenseExpmMethod::Taylor => Box::new(TaylorExpm::new(16)),
             DenseExpmMethod::TaylorB => Box::new(TaylorBandedExpm::new(16, 1, self.iom-1)),
             DenseExpmMethod::Pade => Box::new(PadeExpm::new(12)),
-            DenseExpmMethod::Cram16 => Box::new(matexp_cauchy::gen_cram_expm(16)),
-            DenseExpmMethod::Parabolic => Box::new(matexp_cauchy::gen_parabolic_expm(24)),
+            DenseExpmMethod::Cram16 => Box::new(pfd::gen_cram_expm(16)),
+            DenseExpmMethod::Parabolic => Box::new(pfd::gen_parabolic_expm(24)),
         };
-        let mut krylov = KrylovExpm::new(
+        let mut krylov = PhiEvalKrylov::new(
             dense,
             self.m.min(50),
             self.max_dim,
@@ -719,11 +719,11 @@ impl LejaOptions {
     /// # Errors
     ///
     /// Returns an error if `LejaOptions::validate` fails.
-    fn evaluator(&self) -> Result<LejaPhiEval, IntegratorBuildError> {
+    fn evaluator(&self) -> Result<PhiEvalLeja, IntegratorBuildError> {
         self.validate()?;
         let points = LejaPoints::new_from_fn("leja_circle").slice(0, self.m + 2);
         let (a, b, c) = self.spectrum.bounds();
-        let adapter: Box<dyn crate::matexp_leja::GetSpectrumBounds> = match &self.spectrum {
+        let adapter: Box<dyn crate::matexp_operator::leja::GetSpectrumBounds> = match &self.spectrum {
             LejaSpectrum::Static { .. } => Box::new(LejaEllipseAdapterStatic::new(a, b, c)),
             LejaSpectrum::Adaptive {
                 spec_tol,
@@ -741,7 +741,7 @@ impl LejaOptions {
                 *safety_factor,
             )),
         };
-        let mut evaluator = LejaPhiEval::new(
+        let mut evaluator = PhiEvalLeja::new(
             points,
             self.m.min(800),
             self.tol,
@@ -868,7 +868,7 @@ impl TaylorOptions {
     ///
     /// Returns an error if `tol` is not finite and positive, `m` is 0, or the
     /// spectrum bounds are invalid (not finite, `a > b`, or `c < 0`).
-    fn evaluator(&self) -> Result<LejaPhiEval, IntegratorBuildError> {
+    fn evaluator(&self) -> Result<PhiEvalLeja, IntegratorBuildError> {
         positive_f64("Taylor tolerance", self.tol)?;
         if self.m == 0 {
             return Err(IntegratorBuildError::new("Taylor m must be positive"));
@@ -885,7 +885,7 @@ impl TaylorOptions {
         }
         let points = LejaPoints::new(vec![0.0; self.m], vec![0.0; self.m]);
         let adapter = LejaEllipseAdapterStatic::new(self.a, self.b, self.c);
-        Ok(LejaPhiEval::new(
+        Ok(PhiEvalLeja::new(
             points,
             self.m.min(800),
             self.tol,

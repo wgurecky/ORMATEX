@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+//! Fixed-length Taylor series prefix for matrix-free Leja interpolation.
 use faer::prelude::*;
 use faer::matrix_free::LinOp;
 use faer::dyn_stack::{MemBuffer, MemStack};

@@ -8,8 +8,8 @@ use ormatex::linear_solver::{
     GmresSolver, LinearSolveKind, LinearSolverOptions, LinearSystemWop, PreconditionerProvider,
     SparseLuPrecond, WopCoeffs,
 };
+use ormatex::matexp_dense::pade::matexp;
 use ormatex::matexp_operator::pfd::PhiEvalPfd;
-use ormatex::matexp_pade::matexp;
 use ormatex::ode_sys::StepError;
 use ormatex::test_common::TestBatemanSys;
 
