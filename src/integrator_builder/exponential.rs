@@ -446,7 +446,7 @@ impl LejaDdMethod {
 /// the maximum real part, and `c` is the maximum magnitude of the imaginary
 /// part. Valid bounds are finite with `a <= b` and `c >= 0`; this is checked
 /// by [`ExponentialIntegratorBuilder::build`]. The default is an `Adaptive`
-/// spectrum with `a = -1`, `b = 0`, `c = 1`, `spec_tol = 1e-8`,
+/// spectrum with `a = -1`, `b = 0`, `c = 1`, `spec_tol = 1e-8`, `spec_rtol = 1e-3`,
 /// `spec_iter = 20`, `iom = 2` and `safety_factor = 1.05`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LejaSpectrum {
@@ -467,9 +467,11 @@ pub enum LejaSpectrum {
         b: f64,
         /// Initial maximum magnitude of the imaginary part of the spectrum.
         c: f64,
-        /// Refit when the action on a fixed probe changes by more than this
-        /// absolute infinity-norm tolerance. Valid range: finite and $\ge 0$.
+        /// Absolute tolerance on the change in the probe action (infinity norm).
         spec_tol: f64,
+        /// Relative tolerance against the probe action at the last fit.
+        /// Both refresh tolerances must be finite and nonnegative.
+        spec_rtol: f64,
         /// Maximum number of Arnoldi iterations used to estimate the
         /// spectrum. Not range checked by `build()`.
         spec_iter: usize,
@@ -488,7 +490,8 @@ impl Default for LejaSpectrum {
             a: -1.0,
             b: 0.0,
             c: 1.0,
-            spec_tol: 1.0e-8,
+            spec_tol: Self::DEFAULT_SPEC_TOL,
+            spec_rtol: Self::DEFAULT_SPEC_RTOL,
             spec_iter: 20,
             iom: 2,
             safety_factor: 1.05,
@@ -497,6 +500,23 @@ impl Default for LejaSpectrum {
 }
 
 impl LejaSpectrum {
+    /// Absolute floor for the default adaptive refresh test.
+    pub const DEFAULT_SPEC_TOL: f64 = 1e-8;
+    /// Fractional change allowed since the last spectrum fit by default.
+    pub const DEFAULT_SPEC_RTOL: f64 = 1e-3;
+
+    /// Refit if the change in probe action exceeds `atol + rtol * reference`,
+    /// where `reference` is the infinity norm at the last fit. A change of
+    /// operator scale or a forced update always refits. Static bounds ignore
+    /// these settings. Both tolerances must be finite and nonnegative.
+    pub fn with_refresh_tolerances(mut self, atol: f64, rtol: f64) -> Self {
+        if let Self::Adaptive { spec_tol, spec_rtol, .. } = &mut self {
+            *spec_tol = atol;
+            *spec_rtol = rtol;
+        }
+        self
+    }
+
     /// Create fixed spectrum bounds.
     ///
     /// # Arguments
@@ -508,7 +528,8 @@ impl LejaSpectrum {
         Self::Static { a, b, c }
     }
 
-    /// Create adaptive spectrum bounds estimated by Arnoldi iteration.
+    /// Create adaptive spectrum bounds with an explicit absolute-only refresh
+    /// test. Use [`Self::with_refresh_tolerances`] to add a relative tolerance.
     ///
     /// # Arguments
     ///
@@ -533,6 +554,7 @@ impl LejaSpectrum {
             b,
             c,
             spec_tol,
+            spec_rtol: 0.0,
             spec_iter,
             iom,
             safety_factor,
@@ -551,8 +573,8 @@ impl LejaSpectrum {
     /// # Errors
     ///
     /// Returns an error if `a`, `b` or `c` is not finite, `a > b`, or
-    /// `c < 0`. For `Adaptive`, also if `spec_tol` is not finite and
-    /// non-negative or `safety_factor` is not finite and positive.
+    /// `c < 0`. For `Adaptive`, both refresh tolerances must be finite and
+    /// nonnegative and `safety_factor` must be finite and positive.
     fn validate(&self) -> Result<(), IntegratorBuildError> {
         let (a, b, c) = self.bounds();
         if !a.is_finite() || !b.is_finite() || !c.is_finite() || a > b || c < 0.0 {
@@ -562,11 +584,13 @@ impl LejaSpectrum {
         }
         if let Self::Adaptive {
             spec_tol,
+            spec_rtol,
             safety_factor,
             ..
         } = self
         {
-            nonnegative_f64("Leja spectrum tolerance", *spec_tol)?;
+            nonnegative_f64("Leja absolute spectrum tolerance", *spec_tol)?;
+            nonnegative_f64("Leja relative spectrum tolerance", *spec_rtol)?;
             positive_f64("Leja spectrum safety factor", *safety_factor)?;
         }
         Ok(())
@@ -742,17 +766,20 @@ impl LejaOptions {
             LejaSpectrum::Static { .. } => Box::new(LejaEllipseAdapterStatic::new(a, b, c)),
             LejaSpectrum::Adaptive {
                 spec_tol,
+                spec_rtol,
                 spec_iter,
                 iom,
                 safety_factor,
                 ..
             } => match self.projection {
-                LejaProjection::ArnoldiIOM => Box::new(LejaEllipseAdapterArnoldiIOM::new(
-                    a, b, c, *spec_tol, *spec_iter, *iom, *safety_factor,
-                )),
-                LejaProjection::RayleighRitz => Box::new(RayleighRitz::new(
-                    a, b, c, *spec_tol, *spec_iter, *iom, *safety_factor,
-                )),
+                LejaProjection::ArnoldiIOM => Box::new(
+                    LejaEllipseAdapterArnoldiIOM::new(a, b, c, *spec_tol, *spec_iter, *iom, *safety_factor)
+                        .with_spec_rtol(*spec_rtol),
+                ),
+                LejaProjection::RayleighRitz => Box::new(
+                    RayleighRitz::new(a, b, c, *spec_tol, *spec_iter, *iom, *safety_factor)
+                        .with_spec_rtol(*spec_rtol),
+                ),
             },
         };
         let mut evaluator = PhiEvalLeja::new(
@@ -1036,8 +1063,8 @@ impl ExponentialIntegratorBuilder {
     ///   is 0, `m` is 0, `m` is greater than `max_dim`, or `iom` is 0, or
     /// * for a Leja evaluator: `tol` is not finite and positive, `m` is 0,
     ///   `m + 2` overflows, the spectrum bounds `a`, `b`, `c` are not finite,
-    ///   `a > b` or `c < 0`, or (adaptive spectrum) `spec_tol` is not finite
-    ///   and non-negative or `safety_factor` is not finite and positive, or
+    ///   `a > b` or `c < 0`, or (adaptive spectrum) either refresh tolerance
+    ///   is negative or nonfinite or `safety_factor` is not finite and positive, or
     /// * for a Taylor evaluator: `tol` is not finite and positive, `m` is 0,
     ///   or the bounds `a`, `b`, `c` are not finite, `a > b` or `c < 0`.
     pub fn build(&self) -> Result<BuiltExponentialIntegrator, IntegratorBuildError> {
@@ -1119,6 +1146,57 @@ mod tests {
                 .with_evaluator(evaluator)
                 .build()
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn leja_refresh_uses_last_fit_and_honors_scale_and_forced_updates() {
+        for projection in [LejaProjection::ArnoldiIOM, LejaProjection::RayleighRitz] {
+            let mut evaluator = LejaOptions::default()
+                .with_projection(projection)
+                .with_spectrum(LejaSpectrum::default().with_refresh_tolerances(0.0, 0.1))
+                .evaluator()
+                .unwrap();
+            let adapter = &mut evaluator.leja_ellipse_adapter;
+            let seed = faer::mat![[1.0]];
+            let mut left = |rate: f64, dt, force| {
+                adapter.update(&faer::mat![[-rate]], seed.as_ref(), dt, force);
+                adapter.get_bounds().0
+            };
+            let initial = left(100.0, 1.0, false);
+            assert!((initial + 105.0).abs() < 1e-12);
+            assert_eq!(left(106.0, 1.0, false), initial);
+            // Two small changes must accumulate against 100, not 106.
+            assert!((left(112.0, 1.0, false) + 117.6).abs() < 1e-12);
+            assert!((left(113.0, 0.5, false) + 59.325).abs() < 1e-12);
+            assert!((left(114.0, 0.5, true) + 59.85).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn leja_refresh_absolute_floor_handles_zero_reference() {
+        let mut evaluator = LejaOptions::default()
+            .with_spectrum(LejaSpectrum::default().with_refresh_tolerances(1.0, 0.01))
+            .evaluator()
+            .unwrap();
+        let adapter = &mut evaluator.leja_ellipse_adapter;
+        let seed = faer::mat![[1.0]];
+        adapter.update(&faer::mat![[0.0]], seed.as_ref(), 1.0, false);
+        let zero_fit = adapter.get_bounds();
+        // The fixed probe has magnitude below one, so the absolute floor wins.
+        adapter.update(&faer::mat![[-0.5]], seed.as_ref(), 1.0, false);
+        assert_eq!(adapter.get_bounds(), zero_fit);
+        adapter.update(&faer::mat![[-1000.0]], seed.as_ref(), 1.0, false);
+        assert!((adapter.get_bounds().0 + 1050.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn leja_rejects_invalid_refresh_tolerances() {
+        for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+            for (atol, rtol) in [(invalid, 0.0), (0.0, invalid)] {
+                let spectrum = LejaSpectrum::default().with_refresh_tolerances(atol, rtol);
+                assert!(LejaOptions::default().with_spectrum(spectrum).evaluator().is_err());
+            }
         }
     }
 

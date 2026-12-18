@@ -269,8 +269,9 @@ where
 /// * `max_substeps` - Krylov/Leja, number of equal substeps, 0 for none (0)
 /// * `leja_a`, `leja_b`, `leja_c` - Leja/Taylor spectrum bounds (-1.0, 0.0, 1.0)
 /// * `spec_method` - Leja spectrum: `arnoldi` (default), `rayleigh_ritz` or `none` (static)
-/// * `spec_tol`, `spec_iter`, `spec_saftey_factor` - adaptive Leja spectrum
-///   options (1e-8, 20, 1.05)
+/// * `spec_tol`, `spec_rtol` - absolute and relative tolerances on changes
+///   in the Leja spectrum probe action since the last fit (1e-8, 1e-3)
+/// * `spec_iter`, `spec_saftey_factor` - adaptive Leja spectrum options (20, 1.05)
 ///
 /// Implicit linear solves use `max(tol_lin_abs, tol_lin_rel * ||rhs||_2)`.
 /// Both tolerances must be finite and nonnegative, and at least one positive.
@@ -323,7 +324,9 @@ fn integrate_wrapper_rs<'py>(
     let max_substeps: usize =
         get_val_or_default(py, &kd_hash, String::from("max_substeps"), 0);
     let spec_tol: f64 =
-        get_val_or_default(py, &kd_hash, String::from("spec_tol"), 1.0e-8);
+        get_val_or_default(py, &kd_hash, String::from("spec_tol"), LejaSpectrum::DEFAULT_SPEC_TOL);
+    let spec_rtol: f64 =
+        get_val_or_default(py, &kd_hash, String::from("spec_rtol"), LejaSpectrum::DEFAULT_SPEC_RTOL);
     let spec_iter: usize =
         get_val_or_default(py, &kd_hash, String::from("spec_iter"), 20);
     let spec_method: String =
@@ -400,9 +403,18 @@ fn integrate_wrapper_rs<'py>(
                             "unsupported Leja spectrum method: {spec_method}"
                         ))),
                     };
-                    options.with_projection(projection).with_spectrum(LejaSpectrum::adaptive(
-                        leja_a, leja_b, leja_c, spec_tol, spec_iter, iom, safety_factor,
-                    ))
+                    options
+                        .with_projection(projection)
+                        .with_spectrum(LejaSpectrum::Adaptive {
+                            a: leja_a,
+                            b: leja_b,
+                            c: leja_c,
+                            spec_tol,
+                            spec_rtol,
+                            spec_iter,
+                            iom,
+                            safety_factor,
+                        })
                 };
                 let dd_method = LejaDdMethod::from_str(&dd_method)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
