@@ -26,7 +26,7 @@ from discussion here:  https://github.com/jax-ml/jax/discussions/10598
 from abc import ABCMeta
 from abc import abstractmethod, abstractproperty
 from collections.abc import Callable, Iterable
-from typing import Optional
+from typing import Optional, Protocol, Tuple
 import inspect
 import numpy as np
 from functools import partial
@@ -240,7 +240,7 @@ class CustomJacLinOp(SysJacLinOp):
 
     # for finite difference fallback
     _frhs_u: jax.Array
-    _eps: float
+    _eps: float | None
 
     def __init__(self, t, u, frhs: eqx.Module, f_du: jax.Array, f_dt: jax.Array=None, frhs_kwargs: dict={}, **kwargs):
         super().__init__(t, u, frhs, frhs_kwargs, **kwargs)
@@ -258,7 +258,7 @@ class CustomJacLinOp(SysJacLinOp):
     def _fdt(self) -> jax.Array:
         if self._f_dt is None:
             # if f_dt is not supplied, use finite difference fallback
-            eps = self._eps
+            eps = self._eps or 0.5e-8
             f_dt = (self._frhs(self._t + eps, self._u, **self._frhs_kwargs) - self._frhs_u) / eps
             return f_dt
         else:
@@ -347,7 +347,7 @@ class FdJacLinOp(SysJacLinOp):
         self._eps = kwargs.get("eps", 0.5e-8)
 
     @property
-    def shape(self) -> (int, int):
+    def shape(self) -> Tuple[int, int]:
         """
         LinOp shape
         """
@@ -542,15 +542,25 @@ class StepResult:
     err: float
 
 
+class IntegrateMethod(Protocol):
+    names: list[str]
+    order: int
+    default_phi: str | None
+
+    def __call__(self, *args, **kwargs) -> StepResult:
+        ...
+
+
 class IntegrateSys(metaclass=ABCMeta):
     """
     Defines interface to time integrators
     """
 
     # list of valid methods
-    _valid_methods = {}
+    _valid_methods: dict[str, IntegrateMethod] = {}
 
     # decorator to annotate new valid methods
+    @staticmethod
     def register_method(names: Iterable[str], order: int, default_phi: Optional[str] = None):
         def method_decorator(func):
             func._is_valid_method = True
@@ -561,6 +571,7 @@ class IntegrateSys(metaclass=ABCMeta):
         return method_decorator
 
     # class decorator to build _valid_methods
+    @staticmethod
     def populate_valid_methods(cls):
         def is_valid_method(member):
             return hasattr(member, "_is_valid_method")
