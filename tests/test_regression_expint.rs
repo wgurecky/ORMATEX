@@ -4,7 +4,7 @@
 use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use ormatex::matexp_dense::pade::PadeExpm;
-use ormatex::matexp_operator::krylov::PhiEvalKrylov;
+use ormatex::matexp_operator::krylov::{PhiEvalKrylov, PhiEvalKrylovVich};
 use ormatex::matexp_operator::leja::{
     LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, PhiEvalLeja,
 };
@@ -190,6 +190,26 @@ fn expint_regression_nonauto() {
     for (method, evaluator, label) in cases {
         let state = run_nonauto_case(method, evaluator);
         assert_state_close(label, &state, &reference, 1e-3);
+    }
+}
+
+#[test]
+fn expint_regression_krylov_vich() {
+    let y0 = faer::mat![[0.001_f64], [0.1_f64], [1.0_f64]];
+    let bateman = bateman_reference(10.0, y0.as_ref());
+    let nonauto = faer::mat![[(-0.5_f64).exp()]];
+    for method in ["exprb3", "epi3"] {
+        for substeps in [0, 3] {
+            let evaluator = || {
+                let mut eval = PhiEvalKrylovVich::new(Box::new(PadeExpm::new(12)), 6, 80, 1e-12, Some(2));
+                eval.set_max_substeps(substeps);
+                eval
+            };
+            let state = run_bateman(method, evaluator());
+            assert_state_close(method, &state, &bateman, 1e-7);
+            let state = run_nonauto(method, evaluator());
+            assert_state_close(method, &state, &nonauto, 1e-3);
+        }
     }
 }
 

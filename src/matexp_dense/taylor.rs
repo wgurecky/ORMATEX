@@ -36,6 +36,7 @@ use faer_traits::math_utils::{abs, add, copy, eps, from_f64, mul, mul_real};
 use num_traits::ToPrimitive;
 use statrs::function::factorial;
 use crate::matexp_traits::DensePhikvEvaluator;
+use super::phi_e1_extension;
 
 /// Compute the dense matrix exponential using the Taylor series.
 ///
@@ -277,13 +278,14 @@ fn evaluate_banded_taylor<T: ComplexField>(
     k: usize,
 ) -> Mat<T> {
     let mut result = Mat::<T>::zeros(n, n);
-    let mut fact = factorial::factorial(k as u64);
+    // Keep representable coefficients even when the factorial itself overflows.
+    let mut inv_fact = 1.0 / factorial::factorial(k as u64);
     let mut coefficients = Vec::with_capacity(p);
     for j in 1..=p {
-        coefficients.push(from_f64::<T>(1.0 / fact));
-        fact *= k as f64 + j as f64;
+        coefficients.push(from_f64::<T>(inv_fact));
+        inv_fact /= k as f64 + j as f64;
     }
-    let leading = from_f64::<T>(1.0 / fact);
+    let leading = from_f64::<T>(inv_fact);
     let lower_bidiagonal = bl == 1 && bu == 0;
     let mut scratch: Vec<_> = (0..n).map(|_| T::zero_impl()).collect();
 
@@ -695,7 +697,8 @@ where
 /// Taylor series evaluator of $\varphi_k(A t)v$ for dense banded matrices.
 ///
 /// Uses [`phik_taylor_banded_ext`] to form $\varphi_k(A t)$ and applies it
-/// to the given vector or matrix of column vectors.
+/// to the given vector or matrix of column vectors. The action on $e_1$
+/// uses a compact banded extension of size $n+k$.
 ///
 /// The caller is responsible for setting `bl` (lower bandwidth) and `bu`
 /// (upper bandwidth) to cover all nonzero entries of `A`. Entries outside
@@ -729,7 +732,14 @@ where
     }
 
     fn apply_phi_k_e1(&self, a: MatRef<T>, dt: f64, k: usize, par: Par) -> Mat<T> {
-        phik_taylor_banded_ext((dt * a).as_ref(), self.bl, self.bu, 16, k, par).col(0).as_mat().to_owned()
+        if k == 0 {
+            return matexp_banded_ts_ss((dt * a).as_ref(), self.bl, self.bu, 16, par)
+                .col(0).as_mat().to_owned();
+        }
+        let ext = phi_e1_extension(a, dt, k, (self.bl, self.bu));
+        // The chain uses the first k powers before the Taylor series in A starts.
+        matexp_banded_ts_ss(ext.as_ref(), self.bl.max(1), self.bu, 16 + k, par)
+            .get(k.., ..1).to_owned()
     }
 }
 
@@ -763,6 +773,26 @@ mod test_matexp_taylor {
             let actual = evaluator.apply_phi_k(a.as_ref(), dt, v.as_ref(), k, Par::Seq);
             let expected = phi_ext(scaled_a.as_ref(), k, Par::Seq) * v.as_ref();
             mat_mat_approx_eq(actual.as_ref(), expected.as_ref(), 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_compact_banded_taylor_phi_k_e1() {
+        let clean = faer::mat![[-2.0_f64, 0.5, 0.0], [0.0, -1.5, 0.25], [0.0, 0.0, -1.0]];
+        let mut input = clean.clone();
+        input[(1, 0)] = 30.0;
+        input[(0, 2)] = 50.0;
+        let eval = TaylorBandedExpm::new(16, 0, 1);
+        for dt in [-0.75, 0.0, 3.0] {
+            let z = dt * clean.as_ref();
+            for k in [0, 1, 3, 20, 170] {
+                let reference = phik_taylor_banded_ext(z.as_ref(), 0, 1, 16, k, Par::Seq);
+                let expected = reference.get(.., ..1);
+                let actual = eval.apply_phi_k_e1(input.as_ref(), dt, k, Par::Seq);
+                assert_eq!(actual.shape(), (3, 1));
+                let error = (actual.as_ref() - expected).norm_max() / expected.norm_max();
+                assert!(error < 1e-11, "dt={dt}, k={k}, relative error={error}");
+            }
         }
     }
 

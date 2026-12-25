@@ -6,7 +6,7 @@ use faer::Par;
 use ormatex::matexp_dense::pade::PadeExpm;
 use ormatex::matexp_dense::pfd::gen_cram_expm;
 use ormatex::matexp_dense::taylor::TaylorBandedExpm;
-use ormatex::matexp_operator::krylov::PhiEvalKrylov;
+use ormatex::matexp_operator::krylov::{PhiEvalKrylov, PhiEvalKrylovVich};
 use ormatex::matexp_operator::leja::{
     LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, PhiEvalLeja,
 };
@@ -56,9 +56,10 @@ fn trait_objects_accept_arrays_and_subslices() {
     assert!((dense_array - expected.as_ref()).norm_max() < 1e-10);
 
     let ext = DynRefExtendedLinOp::new(scale, &a, vb, ks);
-    let mut evaluators: [Box<dyn LinOpPhikvEvaluator>; 3] = [
+    let mut evaluators: [Box<dyn LinOpPhikvEvaluator>; 4] = [
         Box::new(PhiEvalPfd::cram(16)),
         Box::new(PhiEvalKrylov::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12))),
+        Box::new(PhiEvalKrylovVich::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12))),
         Box::new(leja(true, 0)),
     ];
     for eval in &mut evaluators {
@@ -66,6 +67,86 @@ fn trait_objects_accept_arrays_and_subslices() {
         let actual = eval.apply_phi_k_v(&ext, 1.0, vb, ks, Par::Seq);
         assert!((actual - expected.as_ref()).norm_max() < 1e-8);
     }
+}
+
+#[test]
+fn vich_combinations_match_dense_for_orders_scales_and_substeps() {
+    let a = matrix();
+    let vectors: Vec<_> = (0..4).map(|j| {
+        Mat::from_fn(12, 1, |i, _| (((i + 1) * (j + 1)) as f64 / 7.0).sin())
+    }).collect();
+    let pade = PadeExpm::new(12);
+    let dt = 0.4;
+    for ks in [vec![2, 0], vec![3], vec![2, 2, 0], vec![0, 0, 1], vec![0], vec![0, 1, 2]] {
+        let vb: Vec<_> = vectors[..ks.len()].iter().map(|v| v.as_ref()).collect();
+        let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
+        for tau in [-0.8_f64, 0.0, 0.6, 1.0] {
+            let mut reference = Mat::<f64>::zeros(12, 1);
+            for (v, &k) in vb.iter().zip(&ks) {
+                reference += tau.powi(k as i32) * pade.apply_phi_k(a.as_ref(), tau * dt, *v, k, Par::Seq);
+            }
+            for substeps in [0, 1, 3] {
+                let mut eval = PhiEvalKrylovVich::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12));
+                eval.set_max_substeps(substeps);
+                assert_eq!(eval.max_substeps(), substeps);
+                let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+                assert!((actual - reference.as_ref()).norm_max() < 1e-9, "ks={ks:?}, tau={tau}, substeps={substeps}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vich_single_phi_matches_dense_with_nonunit_tau() {
+    let a = matrix();
+    let a_dt = 0.4 * a.as_ref();
+    let v = Mat::from_fn(12, 1, |i, _| (i as f64 / 3.0).sin());
+    let zero = Mat::<f64>::zeros(12, 1);
+    let pade = PadeExpm::new(12);
+    for k in 0..=4 {
+        for tau in [-0.8, 0.0, 0.6, 1.0] {
+            let reference = pade.apply_phi_k(a_dt.as_ref(), tau, v.as_ref(), k, Par::Seq);
+            for substeps in [0, 1, 3] {
+                let mut eval = PhiEvalKrylovVich::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12));
+                eval.set_max_substeps(substeps);
+                let actual = eval.apply_phi_k(&a_dt, tau, v.as_ref(), k, Par::Seq);
+                assert!((actual - reference.as_ref()).norm_max() < 1e-9, "k={k}, tau={tau}, substeps={substeps}");
+                assert_eq!(eval.apply_phi_k(&a_dt, tau, zero.as_ref(), k, Par::Seq).norm_max(), 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn vich_zero_and_negative_operator_scale() {
+    let a = matrix();
+    let v = Mat::from_fn(12, 1, |i, _| (i as f64 / 3.0).sin());
+    let vb = [v.as_ref(), v.as_ref()];
+    let ks = [0, 2];
+    let pade = PadeExpm::new(12);
+    for dt in [0.0, -0.4] {
+        let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
+        let tau = 0.6;
+        let reference = pade.apply_phi_k(a.as_ref(), tau * dt, v.as_ref(), 0, Par::Seq)
+            + tau * tau * pade.apply_phi_k(a.as_ref(), tau * dt, v.as_ref(), 2, Par::Seq);
+        for substeps in [0, 3] {
+            let mut eval = PhiEvalKrylovVich::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, Some(12));
+            eval.set_max_substeps(substeps);
+            let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
+            assert!((actual - reference.as_ref()).norm_max() < 1e-9, "dt={dt}, substeps={substeps}");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "orders differ from the extended operator")]
+fn vich_rejects_mismatched_orders() {
+    let a = matrix();
+    let v = Mat::<f64>::ones(12, 1);
+    let vb = [v.as_ref()];
+    let ext = DynRefExtendedLinOp::new(0.4, &a, &vb, &[2]);
+    let mut eval = PhiEvalKrylovVich::new(Box::new(PadeExpm::new(12)), 12, 30, 1e-12, None);
+    eval.apply_phi_k_v(&ext, 1.0, &vb, &[0], Par::Seq);
 }
 
 #[test]

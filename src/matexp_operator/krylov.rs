@@ -30,6 +30,8 @@
 //! linear combinations of phi-functions through an extended (augmented) linear
 //! operator, which requires only a single exponential.
 //! [`PhiEvalKrylov`] implements [`crate::matexp_traits::LinOpPhikvEvaluator`].
+//! [`PhiEvalKrylovVich`] instead uses a Taylor prefix and runs Arnoldi only on
+//! the original operator for linear combinations of phi-functions.
 //!
 //! # References
 //!
@@ -43,6 +45,7 @@
 //!   Math. 423 (2023) 114973.
 use crate::arnoldi::{arnoldi_lop, arnoldi_lop_restarted};
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
+use crate::matexp_operator::taylor::taylor_prefix;
 use crate::ode_sys::DynRefExtendedLinOp;
 use crate::mat_utils::scaled_mm;
 use crate::{perfcount, perflog};
@@ -654,6 +657,189 @@ impl LinOpPhikvEvaluator for PhiEvalKrylov {
     }
 }
 
+/// Krylov evaluator using a Taylor prefix to avoid augmented Arnoldi iterations.
+///
+/// For a linear combination with largest order $p$, the first $p$ terms of
+/// the extended exponential are computed by [`taylor_prefix`]. The remainder
+/// is a $\varphi_p$ action on the original scaled operator, using the adaptive
+/// Krylov implementation of [`PhiEvalKrylov`]. The Krylov dimension limit
+/// applies to the basis size, not to the total number of operator products.
+///
+/// Substeps carry the full extended vector and use the same tolerance in each
+/// substep. As with [`PhiEvalKrylov`], reaching the maximum dimension can
+/// return a result that does not meet the requested tolerance.
+pub struct PhiEvalKrylovVich {
+    krylov: PhiEvalKrylov,
+}
+
+impl PhiEvalKrylovVich {
+    /// Creates a Taylor-prefix Krylov phi-function evaluator.
+    ///
+    /// Defaults and dimension validation match [`PhiEvalKrylov::new`].
+    ///
+    /// # Arguments
+    ///
+    /// * `expmv` - dense evaluator for the projected Hessenberg matrix
+    /// * `m` - initial Krylov subspace dimension
+    /// * `krylov_dim_max` - maximum Krylov subspace dimension
+    /// * `tol` - tolerance on the adaptive Krylov error estimate
+    /// * `iom_in` - incomplete orthogonalization depth; defaults to 2 if `None`
+    ///
+    /// # Panics
+    ///
+    /// Panics if `krylov_dim_max` is zero or if `m > krylov_dim_max`.
+    pub fn new(
+        expmv: Box<dyn DensePhikvEvaluator>,
+        m: usize,
+        krylov_dim_max: usize,
+        tol: f64,
+        iom_in: Option<usize>,
+    ) -> Self {
+        Self { krylov: PhiEvalKrylov::new(expmv, m, krylov_dim_max, tol, iom_in) }
+    }
+
+    /// Sets whether adaptive Krylov diagnostics are printed.
+    ///
+    /// # Arguments
+    ///
+    /// * `verbose` - whether to print diagnostics
+    pub fn set_verbosity(&mut self, verbose: bool) {
+        self.krylov.set_verbosity(verbose);
+    }
+
+    /// Sets the parallelism of the projected dense phi-function evaluation.
+    ///
+    /// # Arguments
+    ///
+    /// * `par` - faer parallelism for the dense evaluator
+    pub fn set_dense_par(&mut self, par: Par) {
+        self.krylov.set_dense_par(par);
+    }
+
+    /// Sets the adaptive Krylov dimension increment.
+    ///
+    /// # Arguments
+    ///
+    /// * `krylov_dim_inc` - number of Arnoldi iterations added per adaptive step
+    pub fn set_krylov_dim_inc(&mut self, krylov_dim_inc: usize) {
+        self.krylov.set_krylov_dim_inc(krylov_dim_inc);
+    }
+
+    /// Sets the adaptive Krylov dimension lookback.
+    ///
+    /// # Arguments
+    ///
+    /// * `krylov_dim_lookback` - number of trailing Krylov steps to examine
+    pub fn set_krylov_dim_lookback(&mut self, krylov_dim_lookback: usize) {
+        self.krylov.set_krylov_dim_lookback(krylov_dim_lookback);
+    }
+
+    /// Sets the number of equal substeps, or zero to disable substepping.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_substeps` - number of substeps, or zero for a single step
+    pub fn set_max_substeps(&mut self, max_substeps: usize) {
+        self.krylov.set_max_substeps(max_substeps);
+    }
+
+    /// Returns the number of substeps, or zero when substepping is disabled.
+    pub fn max_substeps(&self) -> usize {
+        self.krylov.max_substeps()
+    }
+
+    /// Sets the starting dimension and clears remembered adaptive dimensions.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - Krylov subspace dimension
+    ///
+    /// # Panics
+    ///
+    /// Panics if `m` is zero or exceeds the maximum Krylov dimension.
+    pub fn set_m(&mut self, m: usize) {
+        self.krylov.set_m(m);
+    }
+
+    /// Evaluates the upper block of $\exp(\tau \tilde A)\tilde v$.
+    ///
+    /// # Arguments
+    ///
+    /// * `ext_a_dt` - extended operator built using `vb`
+    /// * `tau` - scale applied to the extended operator
+    /// * `vb` - vectors used to build the extended operator, unchanged and in order
+    ///
+    /// # Returns
+    ///
+    /// The sum $\sum_j \tau^{k_j} \varphi_{k_j}(\tau \Delta t A) v_j$.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the vector shapes do not match the operator.
+    pub fn apply_linop_ext(
+        &mut self,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
+        vb: &[MatRef<'_, f64>],
+    ) -> Mat<f64> {
+        let (mut w, n) = ext_a_dt.get_v(vb);
+        if tau == 0.0 {
+            return w.get(0..n, ..).to_owned();
+        }
+        let p = ext_a_dt.nrows() - n;
+        let n_sub = max(self.max_substeps(), 1);
+        let sub_tau = tau / n_sub as f64;
+        let a_dt = ext_a_dt.inner_scaled_lop();
+        for _ in 0..n_sub {
+            let (mut prefix, wp) = taylor_prefix(ext_a_dt, sub_tau, w.as_ref(), p);
+            let seed = wp.get(0..n, ..);
+            if seed.norm_l2() != 0.0 {
+                let correction = self.krylov.apply_phik_linop_adapt(&a_dt, sub_tau, seed, p);
+                let mut top = prefix.get_mut(0..n, ..);
+                top += correction.as_ref();
+            }
+            // The nilpotent lower block is already exact in the prefix.
+            w = prefix;
+        }
+        w.get(0..n, ..).to_owned()
+    }
+}
+
+impl LinOpPhikvEvaluator for PhiEvalKrylovVich {
+    fn apply_phi_k_v(
+        &mut self,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
+        vb: &[MatRef<'_, f64>],
+        ks: &[usize],
+        _par: Par,
+    ) -> Mat<f64> {
+        perflog!("krylov_vich.apply_phi_k_v");
+        ext_a_dt.assert_orders(ks);
+        self.apply_linop_ext(ext_a_dt, tau, vb)
+    }
+
+    fn apply_phi_k(
+        &mut self,
+        a_dt: &dyn LinOp<f64>,
+        tau: f64,
+        v: MatRef<f64>,
+        k: usize,
+        _par: Par,
+    ) -> Mat<f64> {
+        perflog!("krylov_vich.apply_phi_k");
+        if v.norm_l2() == 0.0 {
+            return v.to_owned();
+        }
+        if self.max_substeps() == 0 {
+            return self.krylov.apply_phik_linop_adapt(a_dt, tau, v, k);
+        }
+        let vb = [v];
+        let ext_a_dt = DynRefExtendedLinOp::new(tau, a_dt, &vb, &[k]);
+        self.apply_linop_ext(&ext_a_dt, 1.0, &vb)
+    }
+}
+
 /// Compute the augmenting term in the hybrid krylov-newton polynomial
 /// with krylov subspace.
 ///
@@ -757,6 +943,61 @@ mod test_matexp_krylov {
         let mut eval = PhiEvalKrylov::new(expmv, m, krylov_dim_max, 1e-12, Some(iom));
         eval.set_max_substeps(max_substeps);
         eval
+    }
+
+    #[test]
+    fn test_vich_uses_original_space_and_skips_zero_seed() {
+        let (a, v) = gen_test_c(12);
+        let vb = [v.as_ref()];
+        let ks = [3];
+        let ext = DynRefExtendedLinOp::new(0.3, &a, &vb, &ks);
+        let mut eval = PhiEvalKrylovVich::new(
+            Box::new(crate::matexp_dense::pade::PadeExpm::new(12)), 12, 30, 1e-12, Some(12),
+        );
+        eval.apply_phi_k_v(&ext, 0.7, &vb, &ks, Par::Seq);
+        assert_eq!(eval.krylov.qs.nrows(), a.nrows());
+        assert!(eval.krylov.m_by_call.contains_key(&(3, a.nrows())));
+
+        // A nonzero Taylor prefix can have a zero remainder seed.
+        let a = -Mat::<f64>::identity(12, 12);
+        let half_v = 0.5 * v.as_ref();
+        let vb = [v.as_ref(), half_v.as_ref()];
+        let ks = [1, 2];
+        let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &ks);
+        let mut eval = PhiEvalKrylovVich::new(
+            Box::new(crate::matexp_dense::pade::PadeExpm::new(12)), 12, 30, 1e-12, Some(12),
+        );
+        let result = eval.apply_phi_k_v(&ext, 1.0, &vb, &ks, Par::Seq);
+        assert!((result - v.as_ref()).norm_max() < 1e-12);
+        assert_eq!(eval.krylov.qs.nrows(), 0);
+    }
+
+    #[test]
+    fn test_vich_adaptive_growth_and_reuse() {
+        let (a, v0) = gen_test_c(80);
+        let a = 20.0 * a.as_ref();
+        let v2 = Mat::from_fn(80, 1, |i, _| ((i + 1) as f64).cos());
+        let vb = [v0.as_ref(), v2.as_ref()];
+        let ks = [0, 2];
+        let ext = DynRefExtendedLinOp::new(0.3, &a, &vb, &ks);
+        let z = 0.21 * a.as_ref();
+        let reference = phi_ext(z.as_ref(), 0, Par::Seq) * v0.as_ref()
+            + 0.49 * phi_ext(z.as_ref(), 2, Par::Seq) * v2.as_ref();
+        let mut eval = PhiEvalKrylovVich::new(
+            Box::new(crate::matexp_dense::pade::PadeExpm::new(12)), 4, 80, 1e-12, Some(2),
+        );
+        eval.set_krylov_dim_inc(10);
+        eval.set_krylov_dim_lookback(10);
+        eval.set_dense_par(Par::Seq);
+        eval.set_verbosity(false);
+        eval.set_max_substeps(3);
+        for _ in 0..2 {
+            let actual = eval.apply_phi_k_v(&ext, 0.7, &vb, &ks, Par::Seq);
+            assert!((actual - reference.as_ref()).norm_max() < 1e-9);
+            assert!(eval.krylov.m_by_call[&(2, 80)] > 4);
+        }
+        eval.set_m(4);
+        assert!(eval.krylov.m_by_call.is_empty());
     }
 
     fn max_abs_diff(a: &Mat<f64>, b: &Mat<f64>) -> f64 {

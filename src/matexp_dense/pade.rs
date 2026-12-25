@@ -35,6 +35,7 @@
 //!   Math. 423 (2023) 114973.
 use crate::mat_utils::{qr_solve, mm};
 use crate::matexp_traits::DensePhikvEvaluator;
+use super::phi_e1_extension;
 use faer::complex::ComplexFloat;
 use faer::prelude::*;
 use faer::Par;
@@ -48,8 +49,9 @@ use statrs::function::factorial;
 ///
 /// Implements [`crate::matexp_traits::DensePhikvEvaluator`] by forming the
 /// dense matrix $\varphi_k(A \Delta t)$ with [`phi_ext`] and multiplying it with the
-/// given vector(s). The `max_squarings` setting is stored but is not currently
-/// used by the evaluation routines.
+/// given vector(s). For the action on $e_1$, it uses a compact extension of
+/// size $n+k$ instead. The `max_squarings` setting is stored but is not
+/// currently used by the evaluation routines.
 #[derive(Debug)]
 pub struct PadeExpm {
     _max_squarings: usize,
@@ -82,7 +84,12 @@ where
     }
 
     fn apply_phi_k_e1(&self, a: MatRef<T>, dt: f64, k: usize, par: Par) -> Mat<T> {
-        phi_ext((dt * a).as_ref(), k, par).col(0).as_mat().to_owned()
+        if k == 0 {
+            return matexp(a, dt, par).col(0).as_mat().to_owned();
+        }
+        let full_band = a.nrows().saturating_sub(1);
+        let ext = phi_e1_extension(a, dt, k, (full_band, full_band));
+        matexp(ext.as_ref(), 1.0, par).get(k.., ..1).to_owned()
     }
 }
 
@@ -494,6 +501,25 @@ mod test_matexp_pade {
             let phi_a = phi(dense_a.as_ref(), k, PAR);
             let phi_ext_a = phi_ext(dense_a.as_ref(), k, PAR);
             mat_mat_approx_eq(phi_a.as_ref(), phi_ext_a.as_ref(), 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_compact_pade_phi_k_e1() {
+        let a = faer::mat![
+            [c64::new(-1.0, 0.5), c64::new(0.0, 1.0), c64::new(0.0, 0.0)],
+            [c64::new(2.0, 1.0), c64::new(0.0, 0.0), c64::new(0.0, 0.0)],
+            [c64::new(0.0, 1.0), c64::new(0.5, 0.0), c64::new(0.0, 0.0)],
+        ];
+        let pade = PadeExpm::new(12);
+        for dt in [-0.75, 0.0, 2.0] {
+            let z = dt * a.as_ref();
+            for k in 0..=5 {
+                let reference = phi_ext(z.as_ref(), k, PAR);
+                let actual = pade.apply_phi_k_e1(a.as_ref(), dt, k, PAR);
+                assert_eq!(actual.shape(), (3, 1));
+                assert!((actual.as_ref() - reference.get(.., ..1)).norm_max() < 1e-12);
+            }
         }
     }
 
