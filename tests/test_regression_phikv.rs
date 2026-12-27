@@ -105,7 +105,6 @@ fn _case_s3_phikv(krylov_reuse: bool, k: usize) {
         lp,
         400,
         1e-16,
-        "clapm",
         "dd_taylor",
         krylov_reuse,
         Box::new(leja_ellipse_adapter),

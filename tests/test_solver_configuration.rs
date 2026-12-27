@@ -175,16 +175,23 @@ fn epi3_with_taylor_integrates_decay_after_startup() {
         stiffness: vec![1.0],
     };
     let sys = Model(&problem);
-    let mut solver =
-        ExponentialIntegratorBuilder::new(0.0, Mat::ones(1, 1).as_ref(), ExponentialMethod::Epi3)
+    for options in [
+        TaylorOptions::default(),
+        // Five terms miss the target over a full step but suffice with substeps.
+        TaylorOptions::default().with_m(5).with_max_substeps(4),
+    ] {
+        let mut solver = ExponentialIntegratorBuilder::new(
+            0.0, Mat::ones(1, 1).as_ref(), ExponentialMethod::Epi3,
+        )
             .with_tol_fdt(-1.0)
-            .with_taylor(TaylorOptions::default())
+            .with_taylor(options)
             .build()
             .unwrap();
-    let first = solver.step(&sys, 0.1).unwrap();
-    solver.accept_step(first);
-    let second = solver.step(&sys, 0.1).unwrap();
-    assert!((second.y[(0, 0)] - (-0.2_f64).exp()).abs() < 1e-8);
+        let first = solver.step(&sys, 0.1).unwrap();
+        solver.accept_step(first);
+        let second = solver.step(&sys, 0.1).unwrap();
+        assert!((second.y[(0, 0)] - (-0.2_f64).exp()).abs() < 1e-8);
+    }
 }
 
 #[test]

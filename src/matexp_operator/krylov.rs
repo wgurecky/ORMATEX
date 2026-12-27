@@ -695,7 +695,16 @@ impl PhiEvalKrylovVich {
         tol: f64,
         iom_in: Option<usize>,
     ) -> Self {
-        Self { krylov: PhiEvalKrylov::new(expmv, m, krylov_dim_max, tol, iom_in) }
+        Self::from_krylov(PhiEvalKrylov::new(expmv, m, krylov_dim_max, tol, iom_in))
+    }
+
+    /// Wraps a configured Krylov evaluator to reuse its settings and workspace.
+    ///
+    /// # Arguments
+    ///
+    /// * `krylov` - the evaluator to use for the Taylor remainder
+    pub(crate) fn from_krylov(krylov: PhiEvalKrylov) -> Self {
+        Self { krylov }
     }
 
     /// Sets whether adaptive Krylov diagnostics are printed.

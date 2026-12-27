@@ -51,24 +51,38 @@
 //!   exponential integrators. J. Comput. Appl. Math. 423 (2023) 114973.
 use std::str::FromStr;
 
+use faer::matrix_free::LinOp;
 use faer::prelude::*;
 use faer::Par;
 
 use crate::matexp_dense::pade::PadeExpm;
 use crate::matexp_dense::pfd;
 use crate::matexp_dense::taylor::{TaylorExpm, TaylorBandedExpm};
-use crate::matexp_operator::krylov::PhiEvalKrylov;
+use crate::matexp_operator::krylov::{PhiEvalKrylov, PhiEvalKrylovVich};
 use crate::matexp_operator::leja::{
-    LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, LejaProjection,
+    GetSpectrumBounds, LejaEllipseAdapterArnoldiIOM, LejaEllipseAdapterStatic, LejaPoints, LejaProjection,
     PhiEvalLeja, RayleighRitz,
 };
+use crate::matexp_operator::taylor::PhiEvalTaylor;
 use crate::matexp_traits::{DensePhikvEvaluator, LinOpPhikvEvaluator};
 use crate::ode_epirk::EpirkIntegrator;
 use crate::ode_exprb::ExprbIntegrator;
+use crate::ode_sys::DynRefExtendedLinOp;
 
 use crate::integrator_builder::{
     nonnegative_f64, positive_f64, BuiltExponentialIntegrator, BuiltIntegrator, IntegratorBuildError,
 };
+
+/// Configuration for constructing an owned phi-function evaluator.
+trait EvaluatorOptions {
+    type Evaluator: LinOpPhikvEvaluator + 'static;
+
+    /// Check the options without constructing the evaluator.
+    fn validate(&self) -> Result<(), IntegratorBuildError>;
+
+    /// Validate the options and construct the evaluator.
+    fn evaluator(&self) -> Result<Self::Evaluator, IntegratorBuildError>;
+}
 
 /// Exponential time integration methods available from
 /// [`ExponentialIntegratorBuilder`].
@@ -142,8 +156,8 @@ impl ExponentialMethod {
 /// subspace by [`KrylovOptions`].
 ///
 /// The Krylov method reduces the problem to a small dense Hessenberg matrix
-/// $H$ and evaluates $\varphi_k(H)$ with one of these methods. Default:
-/// `Pade`.
+/// $H$ and evaluates $\varphi_k(H)$ with one of these methods.
+/// [`KrylovOptions`] uses [`Self::TaylorB`] by default.
 ///
 /// # References
 ///
@@ -198,10 +212,10 @@ impl FromStr for DenseExpmMethod {
 /// Options for the Krylov subspace phi-function evaluator.
 ///
 /// The action of $\varphi_k(hA)$ on a vector is approximated in the Krylov
-/// subspace $\mathcal K_m(A, v)$ built by Arnoldi iteration. The default
-/// values (see the `Default` impl) are: dense method `Pade`, `m = 100`,
-/// `max_dim = 300`, `iom = 2`, `max_substeps = 0`, `tol = 1e-8`,
-/// `dense_par = Par::Seq`.
+/// subspace $\mathcal K_m(A, v)$ built by Arnoldi iteration. By default, the
+/// evaluator uses a Taylor prefix and banded Taylor (`TaylorB`) on the
+/// projected matrix. The other defaults are `m = 100`, `max_dim = 300`,
+/// `iom = 2`, `max_substeps = 0`, `tol = 1e-8`, and `dense_par = Par::Seq`.
 ///
 /// Options are validated when the integrator is built; see
 /// [`ExponentialIntegratorBuilder::build`].
@@ -215,6 +229,7 @@ impl FromStr for DenseExpmMethod {
 ///   exponential integrators. J. Comput. Appl. Math. 423 (2023) 114973.
 #[derive(Clone, Debug)]
 pub struct KrylovOptions {
+    taylor_prefix: bool,
     dense_method: DenseExpmMethod,
     m: usize,
     max_dim: usize,
@@ -227,6 +242,7 @@ pub struct KrylovOptions {
 impl Default for KrylovOptions {
     fn default() -> Self {
         Self {
+            taylor_prefix: true,
             dense_method: DenseExpmMethod::TaylorB,
             m: 100,
             max_dim: 300,
@@ -239,9 +255,21 @@ impl Default for KrylovOptions {
 }
 
 impl KrylovOptions {
+    /// Select the Krylov evaluator used for phi-function products.
+    ///
+    /// # Arguments
+    ///
+    /// * `taylor_prefix` - `true` (the default) uses [`PhiEvalKrylovVich`],
+    ///   which evaluates a Taylor prefix on the extended operator and applies
+    ///   Arnoldi to the original operator. `false` uses [`PhiEvalKrylov`].
+    pub fn with_taylor_prefix(mut self, taylor_prefix: bool) -> Self {
+        self.taylor_prefix = taylor_prefix;
+        self
+    }
+
     /// Set the dense matrix exponential method used on the projected matrix.
     ///
-    /// Default: [`DenseExpmMethod::Pade`].
+    /// Default: [`DenseExpmMethod::TaylorB`] (banded Taylor).
     ///
     /// # Arguments
     ///
@@ -270,7 +298,7 @@ impl KrylovOptions {
 
     /// Set the maximum Krylov subspace dimension.
     ///
-    /// Default: `100`. Valid range: `max_dim` $\ge 1$ and `max_dim` $\ge$ `m`,
+    /// Default: `300`. Valid range: `max_dim` $\ge 1$ and `max_dim` $\ge$ `m`,
     /// checked by [`ExponentialIntegratorBuilder::build`]. This also sets the
     /// size of the preallocated Arnoldi storage.
     ///
@@ -341,6 +369,45 @@ impl KrylovOptions {
         self.dense_par = dense_par;
         self
     }
+}
+
+enum KrylovEvaluator {
+    Standard(PhiEvalKrylov),
+    Vich(PhiEvalKrylovVich),
+}
+
+impl LinOpPhikvEvaluator for KrylovEvaluator {
+    fn apply_phi_k_v(
+        &mut self,
+        ext_a_dt: &DynRefExtendedLinOp,
+        tau: f64,
+        vb: &[MatRef<'_, f64>],
+        ks: &[usize],
+        par: Par,
+    ) -> Mat<f64> {
+        match self {
+            Self::Standard(eval) => eval.apply_phi_k_v(ext_a_dt, tau, vb, ks, par),
+            Self::Vich(eval) => eval.apply_phi_k_v(ext_a_dt, tau, vb, ks, par),
+        }
+    }
+
+    fn apply_phi_k(
+        &mut self,
+        a_dt: &dyn LinOp<f64>,
+        tau: f64,
+        v: MatRef<f64>,
+        k: usize,
+        par: Par,
+    ) -> Mat<f64> {
+        match self {
+            Self::Standard(eval) => eval.apply_phi_k(a_dt, tau, v, k, par),
+            Self::Vich(eval) => eval.apply_phi_k(a_dt, tau, v, k, par),
+        }
+    }
+}
+
+impl EvaluatorOptions for KrylovOptions {
+    type Evaluator = KrylovEvaluator;
 
     /// Check the Krylov options.
     ///
@@ -366,7 +433,8 @@ impl KrylovOptions {
         Ok(())
     }
 
-    fn evaluator(&self) -> PhiEvalKrylov {
+    fn evaluator(&self) -> Result<Self::Evaluator, IntegratorBuildError> {
+        self.validate()?;
         let dense: Box<dyn DensePhikvEvaluator> = match self.dense_method {
             DenseExpmMethod::Taylor => Box::new(TaylorExpm::new(16)),
             DenseExpmMethod::TaylorB => Box::new(TaylorBandedExpm::new(16, 1, self.iom-1)),
@@ -383,12 +451,16 @@ impl KrylovOptions {
         );
         krylov.set_dense_par(self.dense_par);
         krylov.set_max_substeps(self.max_substeps);
-        krylov
+        Ok(if self.taylor_prefix {
+            KrylovEvaluator::Vich(PhiEvalKrylovVich::from_krylov(krylov))
+        } else {
+            KrylovEvaluator::Standard(krylov)
+        })
     }
 }
 
 /// Method used to compute the divided differences (Newton polynomial
-/// coefficients) for Leja and Taylor phi-function evaluators.
+/// coefficients) for the Leja phi-function evaluator.
 ///
 /// Default: `Taylor`. The name accepted by `FromStr` is given for each variant.
 ///
@@ -735,6 +807,10 @@ impl LejaOptions {
         self.projection = projection;
         self
     }
+}
+
+impl EvaluatorOptions for LejaOptions {
+    type Evaluator = PhiEvalLeja;
 
     /// Check the Leja options.
     ///
@@ -750,19 +826,23 @@ impl LejaOptions {
         self.m.checked_add(2).ok_or_else(|| {
             IntegratorBuildError::new("Leja m is too large")
         })?;
-        self.spectrum.validate()
+        self.spectrum.validate()?;
+        if let LejaSpectrum::Static { a, b, c } = self.spectrum {
+            let (_, scale) = LejaEllipseAdapterStatic::new(a, b, c).get_shift_scale();
+            if !scale.is_finite() || scale < f64::EPSILON {
+                return Err(IntegratorBuildError::new(
+                    "degenerate Leja spectrum bounds; use Taylor or supply nondegenerate bounds",
+                ));
+            }
+        }
+        Ok(())
     }
 
-    /// Validate the options and construct the Leja evaluator.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `LejaOptions::validate` fails.
-    fn evaluator(&self) -> Result<PhiEvalLeja, IntegratorBuildError> {
+    fn evaluator(&self) -> Result<Self::Evaluator, IntegratorBuildError> {
         self.validate()?;
         let points = LejaPoints::new_from_fn("leja_circle").slice(0, self.m + 2);
         let (a, b, c) = self.spectrum.bounds();
-        let adapter: Box<dyn crate::matexp_operator::leja::GetSpectrumBounds> = match &self.spectrum {
+        let adapter: Box<dyn GetSpectrumBounds> = match &self.spectrum {
             LejaSpectrum::Static { .. } => Box::new(LejaEllipseAdapterStatic::new(a, b, c)),
             LejaSpectrum::Adaptive {
                 spec_tol,
@@ -786,7 +866,6 @@ impl LejaOptions {
             points,
             self.m.min(800),
             self.tol,
-            "clapm",
             self.dd_method.name(),
             self.krylov_reuse,
             adapter,
@@ -799,11 +878,8 @@ impl LejaOptions {
 /// Options for the truncated Taylor series phi-function evaluator.
 ///
 /// The action of $\varphi_k(hA)$ on a vector is approximated by a Taylor
-/// polynomial, using a static spectrum ellipse to shift and scale the
-/// operator. This is cheap but only accurate for small $\Vert hA\Vert $. The default
-/// values (see the `Default` impl) are: `m = 100`, `tol = 1e-8`,
-/// `dd_method = LejaDdMethod::Taylor`, `krylov_reuse = false`, and bounds
-/// `a = -1`, `b = 0`, `c = 1`.
+/// polynomial about zero. The default values are `m = 100`, `tol = 1e-8`,
+/// and `max_substeps = 0` (one polynomial over the full step).
 ///
 /// Options are validated when the integrator is built; see
 /// [`ExponentialIntegratorBuilder::build`].
@@ -811,11 +887,7 @@ impl LejaOptions {
 pub struct TaylorOptions {
     m: usize,
     tol: f64,
-    dd_method: LejaDdMethod,
-    krylov_reuse: bool,
-    a: f64,
-    b: f64,
-    c: f64,
+    max_substeps: usize,
 }
 
 impl Default for TaylorOptions {
@@ -823,11 +895,7 @@ impl Default for TaylorOptions {
         Self {
             m: 100,
             tol: 1e-8,
-            dd_method: LejaDdMethod::default(),
-            krylov_reuse: false,
-            a: -1.0,
-            b: 0.0,
-            c: 1.0,
+            max_substeps: 0,
         }
     }
 }
@@ -860,81 +928,41 @@ impl TaylorOptions {
         self
     }
 
-    /// Set the divided difference method passed to the evaluator.
+    /// Set the number of equal substeps used to evaluate one exponential.
     ///
-    /// Default: [`LejaDdMethod::Taylor`]. The Taylor evaluation path does not
-    /// compute divided differences, so this setting may have no effect.
-    ///
-    /// # Arguments
-    ///
-    /// * `dd_method` - divided difference method
-    pub fn with_dd_method(mut self, dd_method: LejaDdMethod) -> Self {
-        self.dd_method = dd_method;
-        self
-    }
-
-    /// Enable or disable re-use of Krylov information, passed to the evaluator.
-    ///
-    /// Default: `false`.
+    /// Default: `0`, which evaluates a single polynomial over the full step.
+    /// A value $N > 0$ uses $N$ equal substeps with the same tolerance.
     ///
     /// # Arguments
     ///
-    /// * `krylov_reuse` - `true` to re-use Krylov information
-    pub fn with_krylov_reuse(mut self, krylov_reuse: bool) -> Self {
-        self.krylov_reuse = krylov_reuse;
+    /// * `max_substeps` - number of substeps, or 0 to disable substepping
+    pub fn with_max_substeps(mut self, max_substeps: usize) -> Self {
+        self.max_substeps = max_substeps;
         self
     }
+}
 
-    /// Set the static spectrum bounds used to shift and scale the operator.
-    ///
-    /// Default: `a = -1`, `b = 0`, `c = 1`. Valid range: `a`, `b`, `c` finite,
-    /// `a <= b` and `c >= 0`, checked by
-    /// [`ExponentialIntegratorBuilder::build`].
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - minimum real part of the spectrum
-    /// * `b` - maximum real part of the spectrum
-    /// * `c` - maximum magnitude of the imaginary part of the spectrum
-    pub fn with_bounds(mut self, a: f64, b: f64, c: f64) -> Self {
-        self.a = a;
-        self.b = b;
-        self.c = c;
-        self
-    }
+impl EvaluatorOptions for TaylorOptions {
+    type Evaluator = PhiEvalTaylor;
 
-    /// Validate the options and construct the Taylor evaluator.
+    /// Check the Taylor options.
     ///
     /// # Errors
     ///
-    /// Returns an error if `tol` is not finite and positive, `m` is 0, or the
-    /// spectrum bounds are invalid (not finite, `a > b`, or `c < 0`).
-    fn evaluator(&self) -> Result<PhiEvalLeja, IntegratorBuildError> {
+    /// Returns an error if `tol` is not finite and positive or `m` is 0.
+    fn validate(&self) -> Result<(), IntegratorBuildError> {
         positive_f64("Taylor tolerance", self.tol)?;
         if self.m == 0 {
             return Err(IntegratorBuildError::new("Taylor m must be positive"));
         }
-        if !self.a.is_finite()
-            || !self.b.is_finite()
-            || !self.c.is_finite()
-            || self.a > self.b
-            || self.c < 0.0
-        {
-            return Err(IntegratorBuildError::new(
-                "invalid Taylor spectrum bounds",
-            ));
-        }
-        let points = LejaPoints::new(vec![0.0; self.m], vec![0.0; self.m]);
-        let adapter = LejaEllipseAdapterStatic::new(self.a, self.b, self.c);
-        Ok(PhiEvalLeja::new(
-            points,
-            self.m.min(800),
-            self.tol,
-            "taylor",
-            self.dd_method.name(),
-            self.krylov_reuse,
-            Box::new(adapter),
-        ))
+        Ok(())
+    }
+
+    fn evaluator(&self) -> Result<Self::Evaluator, IntegratorBuildError> {
+        self.validate()?;
+        let mut evaluator = PhiEvalTaylor::new(self.m.min(800), self.tol);
+        evaluator.set_max_substeps(self.max_substeps);
+        Ok(evaluator)
     }
 }
 
@@ -1063,16 +1091,13 @@ impl ExponentialIntegratorBuilder {
     ///   is 0, `m` is 0, `m` is greater than `max_dim`, or `iom` is 0, or
     /// * for a Leja evaluator: `tol` is not finite and positive, `m` is 0,
     ///   `m + 2` overflows, the spectrum bounds `a`, `b`, `c` are not finite,
-    ///   `a > b` or `c < 0`, or (adaptive spectrum) either refresh tolerance
+    ///   `a > b` or `c < 0`, the static spectrum scale is degenerate, or
+    ///   (adaptive spectrum) either refresh tolerance
     ///   is negative or nonfinite or `safety_factor` is not finite and positive, or
-    /// * for a Taylor evaluator: `tol` is not finite and positive, `m` is 0,
-    ///   or the bounds `a`, `b`, `c` are not finite, `a > b` or `c < 0`.
+    /// * for a Taylor evaluator: `tol` is not finite and positive or `m` is 0.
     pub fn build(&self) -> Result<BuiltExponentialIntegrator, IntegratorBuildError> {
         match &self.evaluator {
-            ExponentialEvaluator::Krylov(options) => {
-                options.validate()?;
-                self.build_with_evaluator(options.evaluator())
-            }
+            ExponentialEvaluator::Krylov(options) => self.build_with_evaluator(options.evaluator()?),
             ExponentialEvaluator::Leja(options) => self.build_with_evaluator(options.evaluator()?),
             ExponentialEvaluator::Taylor(options) => self.build_with_evaluator(options.evaluator()?),
         }
@@ -1122,13 +1147,19 @@ mod tests {
         ];
 
         for method in methods {
-            let mut solver = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), method)
-                .with_krylov(KrylovOptions::default().with_m(6).with_max_dim(20))
-                .build()
-                .unwrap();
-            let step = solver.step(&sys, 0.01).unwrap();
-            solver.accept_step(step);
-            assert_eq!(solver.time(), 0.01);
+            for taylor_prefix in [false, true] {
+                let options = KrylovOptions::default()
+                    .with_m(6)
+                    .with_max_dim(20)
+                    .with_taylor_prefix(taylor_prefix);
+                let mut solver = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), method)
+                    .with_krylov(options)
+                    .build()
+                    .unwrap();
+                let step = solver.step(&sys, 0.01).unwrap();
+                solver.accept_step(step);
+                assert_eq!(solver.time(), 0.01);
+            }
         }
 
         for evaluator in [
@@ -1235,30 +1266,47 @@ mod tests {
     #[test]
     fn rejects_invalid_options() {
         let y0 = faer::mat![[1.0_f64]];
-        assert!(ExponentialIntegratorBuilder::new(
-            0.0,
-            y0.as_ref(),
-            ExponentialMethod::Epi2,
-        )
-        .with_krylov(KrylovOptions::default().with_m(21).with_max_dim(20))
-        .build()
-        .is_err());
-        // iom must be at least 1
-        assert!(ExponentialIntegratorBuilder::new(
-            0.0,
-            y0.as_ref(),
-            ExponentialMethod::Epi2,
-        )
-        .with_krylov(KrylovOptions::default().with_iom(0))
-        .build()
-        .is_err());
+        for taylor_prefix in [false, true] {
+            let options = KrylovOptions::default().with_taylor_prefix(taylor_prefix);
+            for invalid in [options.clone().with_m(21).with_max_dim(20), options.with_iom(0)] {
+                assert!(invalid.validate().is_err());
+                assert!(invalid.evaluator().is_err());
+                assert!(ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
+                    .with_krylov(invalid)
+                    .build()
+                    .is_err());
+            }
+        }
+        for invalid in [TaylorOptions::default().with_m(0), TaylorOptions::default().with_tol(0.0)] {
+            assert!(invalid.validate().is_err());
+            assert!(invalid.evaluator().is_err());
+        }
+
+        let degenerate = LejaOptions::default().with_spectrum(LejaSpectrum::static_bounds(-1.0, -1.0, 0.0));
+        assert!(ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), ExponentialMethod::Epi2)
+            .with_leja(degenerate)
+            .build()
+            .is_err());
     }
 
     #[test]
-    fn krylov_max_substeps_is_plumbed_to_evaluator() {
-        assert_eq!(KrylovOptions::default().evaluator().max_substeps(), 0);
-        let options = KrylovOptions::default().with_max_substeps(3);
-        assert_eq!(options.evaluator().max_substeps(), 3);
+    fn krylov_selects_variant_and_configures_substeps() {
+        let defaults = KrylovOptions::default();
+        assert_eq!(defaults.dense_method, DenseExpmMethod::TaylorB);
+        assert!(matches!(
+            defaults.evaluator().unwrap(),
+            KrylovEvaluator::Vich(eval) if eval.max_substeps() == 0
+        ));
+
+        let options = defaults.with_max_substeps(3);
+        assert!(matches!(
+            options.evaluator().unwrap(),
+            KrylovEvaluator::Vich(eval) if eval.max_substeps() == 3
+        ));
+        assert!(matches!(
+            options.with_taylor_prefix(false).evaluator().unwrap(),
+            KrylovEvaluator::Standard(eval) if eval.max_substeps() == 3
+        ));
     }
 
     #[test]
@@ -1269,26 +1317,29 @@ mod tests {
         // `apply_phi_k`, whose substepped form runs on the extended operator
         // and so needs a larger (n + k) Krylov dimension than the state size.
         for method in [ExponentialMethod::Epi2, ExponentialMethod::Exprb2] {
-            let step_with = |max_substeps: usize| {
-                let options = KrylovOptions::default()
-                    .with_m(10)
-                    .with_max_dim(20)
-                    .with_iom(20)
-                    .with_tol(1e-12)
-                    .with_max_substeps(max_substeps);
-                let mut solver = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), method)
-                    .with_krylov(options)
-                    .build()
-                    .unwrap();
-                solver.step(&sys, 0.1).unwrap().y
-            };
-            let base = step_with(0);
-            for max_substeps in [2, 4] {
-                let sub = step_with(max_substeps);
-                assert!(
-                    (&sub - &base).norm_max() < 1e-9,
-                    "{method:?} N={max_substeps}"
-                );
+            for taylor_prefix in [false, true] {
+                let step_with = |max_substeps: usize| {
+                    let options = KrylovOptions::default()
+                        .with_taylor_prefix(taylor_prefix)
+                        .with_m(10)
+                        .with_max_dim(20)
+                        .with_iom(20)
+                        .with_tol(1e-12)
+                        .with_max_substeps(max_substeps);
+                    let mut solver = ExponentialIntegratorBuilder::new(0.0, y0.as_ref(), method)
+                        .with_krylov(options)
+                        .build()
+                        .unwrap();
+                    solver.step(&sys, 0.1).unwrap().y
+                };
+                let base = step_with(0);
+                for max_substeps in [2, 4] {
+                    let sub = step_with(max_substeps);
+                    assert!(
+                        (&sub - &base).norm_max() < 1e-9,
+                        "{method:?}, taylor_prefix={taylor_prefix}, N={max_substeps}"
+                    );
+                }
             }
         }
     }

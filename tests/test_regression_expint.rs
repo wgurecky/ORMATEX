@@ -51,7 +51,6 @@ fn leja_evaluator(adaptive: bool, a: f64, b: f64, c: f64) -> PhiEvalLeja {
         points,
         150,
         1e-12,
-        "clapm",
         "dd_taylor",
         false,
         adapter,

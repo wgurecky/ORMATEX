@@ -55,7 +55,6 @@ use faer::prelude::*;
 
 use csv;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use statrs::function::factorial;
 
 use crate::arnoldi::arnoldi_lop_restarted;
 use crate::matexp_dense::taylor::{phik_taylor_banded_ext, phik_taylor_scaling};
@@ -287,7 +286,8 @@ pub fn gen_leja_line(n_leja: usize, a: f64, b: f64) -> (Vec<f64>, Vec<f64>) {
 ///
 /// # Panics
 ///
-/// Panics if `leja_re` and `leja_im` have different lengths.
+/// Panics if `leja_re` and `leja_im` have different lengths or if the ellipse
+/// scale is zero, negative, or nonfinite.
 pub fn shift_scale_leja(
     leja_re: ColRef<f64>,
     leja_im: ColRef<f64>,
@@ -301,6 +301,8 @@ pub fn shift_scale_leja(
     let hax2 = c;
     let shift = (a + b) / 2.0;
     let scale = (hax1 + hax2) / 2.0;
+    assert!(scale.is_finite() && scale > 0.0,
+        "Degenerate Leja ellipse. Use PhiEvalTaylor or supply nondegenerate bounds.");
     // normalize half axes to capacity 1
     let (h1, h2) = (hax1 / scale, hax2 / scale);
     // shift and scale the leja points
@@ -1068,8 +1070,6 @@ pub struct PhiEvalLeja {
     /// Flag to re-use any krylov subspace information in the
     /// Leja polynomial interpolation procedure.
     krylov_reuse: bool,
-    /// Polynomial approximation method. One of: clapm, relpm, taylor
-    method: String,
     /// Divided difference method
     dd_method: String,
     /// Extracts spectrum information from a LinOp
@@ -1096,8 +1096,6 @@ impl PhiEvalLeja {
     /// * `leja_x` - the leja points
     /// * `m` - maximum polynomial approximation order
     /// * `tol` - leja polynomial approximation tolerance
-    /// * `method` - polynomial approximation method, one of `"clapm"`,
-    ///   `"relpm"` or `"taylor"`
     /// * `dd_method` - method used to compute divided differences. `"dd_phi"`
     ///   selects [`dd_phi`], any other value selects [`dd_taylor`]
     /// * `krylov_reuse` - reuse krylov subspace for fast interpolation at the ritz values
@@ -1106,7 +1104,6 @@ impl PhiEvalLeja {
         leja_x: LejaPoints,
         m: usize,
         tol: f64,
-        method: &str,
         dd_method: &str,
         krylov_reuse: bool,
         leja_ellipse_adapter: Box<dyn GetSpectrumBounds>,
@@ -1119,7 +1116,6 @@ impl PhiEvalLeja {
             abort_tol: 1e26,
             max_substeps: 0,
             krylov_reuse: krylov_reuse,
-            method: method.to_string(),
             dd_method: dd_method.to_string(),
             leja_ellipse_adapter: leja_ellipse_adapter,
             tay_prefix: None,
@@ -1219,73 +1215,6 @@ impl PhiEvalLeja {
         (converged, iter)
     }
 
-    /// Taylor series method to estimate the action of
-    /// the matrix exponential on a vector.
-    ///
-    /// Computes the matrix exponential-vector product: exp(tau*A)*u
-    ///
-    /// # Arguments
-    ///
-    /// * `pm` - the output vector holding the polynomial approximation of
-    ///    the matrix exponential-vector product.
-    /// * `ext_a_lo` - the extended linear operator $\tilde A$
-    /// * `tau` - the substep size in [0, 1]
-    /// * `u` - the rhs vector
-    /// * `shift` - location on the real axis about which the
-    ///    taylor expansion is conducted. Currently unused, assumes 0.
-    /// * `m` - maximum number of taylor iterations
-    fn taylor_expmv(
-        &self,
-        mut pm: faer::MatMut<f64>,
-        ext_a_lo: &dyn LinOp<f64>,
-        tau: f64,
-        u: MatRef<f64>,
-        _shift: f64,
-        m: usize,
-    ) -> (bool, usize, Mat<f64>) {
-        log::info!("=== TS, shift: {:0.6e}", _shift);
-        perflog!("leja.taylor_expmv");
-        let mut iter: usize = 0;
-        let norm_u: f64 = u.norm_l2();
-        let mut err_est = 2.0 * norm_u;
-        let mut converged: bool = err_est == 0.0;
-
-        let mut av = u.to_owned();
-        let mut vm = u.to_owned();
-
-        let par = faer::get_global_parallelism();
-        let mut mem_buf = MemBuffer::new(ext_a_lo.apply_scratch(u.ncols(), par));
-
-        // compute first term of the taylor polynomial
-        // ext_a_lo.apply(pm, u, par, mem_scratch);
-        let mut coeff = 1.0;
-        pm.copy_from(coeff * u);
-
-        for j in 1..m {
-            if converged {
-                break;
-            }
-            coeff = 1.0 / factorial::factorial(j as u64);
-            let mem_scratch = MemStack::new(&mut mem_buf);
-            ext_a_lo.apply(av.as_mut(), vm.as_ref(), par, mem_scratch);
-            vm = tau * av.as_ref();
-            pm += coeff * vm.as_ref();
-
-            // check error estimate
-            err_est = (coeff * vm.norm_l2()).abs();
-            converged = err_est < self.tol * norm_u;
-            iter += 1;
-            log::info!(
-                "tayl, {j}, {:0.8e} + {:0.8e}i, {:0.6e}, {:0.6e}",
-                0.0,
-                0.0,
-                coeff,
-                err_est
-            );
-        }
-        (converged, iter, vm)
-    }
-
     /// Complex conjugate leja point method (CLaPM).
     ///
     /// Computes the matrix exponential-vector product: exp(tau*A)*u
@@ -1318,11 +1247,6 @@ impl PhiEvalLeja {
         // assert!(scale >= 0.0);
         let mut iter: usize = 0;
 
-        // A degenerate ellipse cannot be used to scale Newton iterates.
-        if scale.abs() < f64::EPSILON || self.method.as_str() == "taylor" {
-            let (conv, iter, _) = self.taylor_expmv(pm, ext_a_lo, tau, u, shift, self.m);
-            return (conv, iter);
-        }
         // short-circuit to the real leja point method if all leja points are on the real line
         if self.leja_x.n_leja_real() >= self.m {
             return self.real_leja_expmv(pm, ext_a_lo, tau, u, shift, scale, coeffs, false);
@@ -1479,9 +1403,8 @@ impl PhiEvalLeja {
 
     /// compute leja poly coeffs by divided difference
     fn leja_poly_coeffs(&self, lp: &LejaPoints, shift: f64, scale: f64, h: f64) -> Col<c64> {
-        if self.method == "taylor" || scale.abs() < f64::EPSILON {
-            return faer::Col::zeros(1);
-        }
+        assert!(scale.is_finite() && scale.abs() >= f64::EPSILON,
+            "Degenerate Leja ellipse. Use PhiEvalTaylor or supply nondegenerate bounds.");
         perflog!("leja.coefficients");
         if self.dd_method == "dd_phi" {
             log::info!("Running dd_phi divided difference calc.");
@@ -1548,7 +1471,6 @@ impl PhiEvalLeja {
         let p = ext_a_dt.nrows() - n;
         let fn_init_prefix = |sub_tau: f64, sub_scale: f64| {
             if !self.krylov_reuse || !self.prepared_reuse || self.prepared_tau != Some(tau)
-                || sub_scale.abs() < f64::EPSILON || self.method == "taylor"
                 || self.leja_x.n_leja_real() >= self.m
                 || p.saturating_add(self.leja_ellipse_adapter.n_ritz()) >= self.m
             {
@@ -1824,6 +1746,15 @@ impl LinOpPhikvEvaluator for PhiEvalLeja {
         );
     }
 }
+
+
+/// Leja evaluator using a Taylor prefix to avoid augmented Leja iterations.
+/// See PhiEvalKrylovVich for Krylov evaluator using the same taylor prefix method.
+///
+pub struct PhiEvalLejaVich {
+    leja: PhiEvalLeja,
+}
+
 
 /// Methods for spectrum adapters.
 ///
@@ -2591,7 +2522,6 @@ pub fn complex_diag_leja_phikv_fitted(
         lp,
         m,
         1e-21,
-        "clapm",
         "dd_taylor",
         krylov_reuse,
         Box::new(leja_ellipse_adapter),
@@ -2654,7 +2584,6 @@ pub fn complex_diag_leja_phikv_static(
         lp,
         m,
         1e-21,
-        "clapm",
         "dd_taylor",
         false,
         Box::new(leja_ellipse_adapter),
@@ -2725,7 +2654,6 @@ fn complex_diag_leja_phikv(
 #[cfg(test)]
 mod test_matexp_leja {
     use std::time::Instant;
-    use crate::matexp_dense::taylor::phik_taylor_ext;
     use crate::mat_utils::mat_mat_approx_eq;
     use crate::matexp_dense::pade::{matexp, phi};
     use crate::test_common::{gen_test_a, gen_test_b, gen_test_c};
@@ -2792,10 +2720,6 @@ mod test_matexp_leja {
         let vb = [v0.as_ref(), v1.as_ref(), v2.as_ref()];
         let ext = DynRefExtendedLinOp::new(0.5, &a, &vb, &[0, 1, 2]);
         let (u, _) = ext.get_v(&vb);
-        let _eval = PhiEvalLeja::new(
-            LejaPoints::new_from_lib("leja_circle"), 20, 1e-8, "clapm", "dd_taylor",
-            false, Box::new(LejaEllipseAdapterStatic::new(-1.0, 0.0, 0.0)),
-        );
         let (sum, w) = taylor_prefix(&ext, 0.3, u.as_ref(), 2);
         mat_mat_approx_eq(sum.as_ref(), faer::mat![[2.3], [0.3], [1.0]].as_ref(), 1e-14);
         mat_mat_approx_eq(w.as_ref(), faer::mat![[0.27], [0.0], [0.0]].as_ref(), 1e-14);
@@ -2817,7 +2741,7 @@ mod test_matexp_leja {
         let exp = (-tau).exp();
         let expected = 2.0 * exp + 3.0 * (1.0 - exp) + 4.0 * (exp - 1.0 + tau);
         let mut eval = PhiEvalLeja::new(
-            LejaPoints::new_from_lib("leja_circle"), 40, 1e-13, "clapm", "dd_taylor",
+            LejaPoints::new_from_lib("leja_circle"), 40, 1e-13, "dd_taylor",
             false, Box::new(LejaEllipseAdapterStatic::new(-1.0, 0.0, 1.0)),
         );
         for p in [0, 2] {
@@ -2836,51 +2760,6 @@ mod test_matexp_leja {
                 assert!((result[(0, 0)] - expected).abs() < 1e-12, "p={p}, use_krylov={use_krylov}");
             }
         }
-    }
-
-    #[test]
-    fn test_taylor_expmv() {
-        // test that exp(dt*A)*v products can be computed by a
-        // taylor polynomial method.
-
-        // Generate a test 3x3 matrix
-        let (test_a, test_v) = gen_test_a();
-
-        // compute the matrix matexp(dt*A)*v using dense impl
-        let expm_tay = phik_taylor_ext(test_a.as_ref(), 16, 0, faer::Par::Seq);
-        let expmv_tay_dense = expm_tay.as_ref() * test_v.as_ref();
-
-        // compute the matrix matexp(dt*A)*v using matfree impl
-        let lp = LejaPoints::new(vec![], vec![]);
-        let leja_ellipse_adapter = LejaEllipseAdapterStatic::new(0., 1.0, 0.);
-        let leja_phikv_eval = PhiEvalLeja::new(
-            lp,
-            20,
-            1e-8,
-            "taylor",
-            "dd_phi",
-            false,
-            Box::new(leja_ellipse_adapter),
-        );
-        let mut expmv_tay_pm = faer::Mat::zeros(test_a.nrows(), 1);
-        leja_phikv_eval.taylor_expmv(
-            expmv_tay_pm.as_mut(),
-            &test_a,
-            1.0,
-            test_v.as_ref(),
-            0.0,
-            20,
-        );
-        println!("{:?}", expmv_tay_dense.as_ref());
-        println!("{:?}", expmv_tay_pm.as_ref());
-
-        // Ensure results are consistent.
-        mat_mat_approx_eq(expmv_tay_pm.as_ref(), expmv_tay_dense.as_ref(), 1e-8);
-
-        // compute the matrix phi_2(dt*A)*v using dense impl
-        let phi2v_tay = phik_taylor_ext((1.0 * &test_a).as_ref(), 16, 2, faer::Par::Seq) * test_v.as_ref();
-        let phi2v_pade = phi((1.0 * &test_a).as_ref(), 2, faer::Par::Seq) * test_v.as_ref();
-        mat_mat_approx_eq(phi2v_pade.as_ref(), phi2v_tay.as_ref(), 1e-8);
     }
 
     #[test]
@@ -2908,7 +2787,6 @@ mod test_matexp_leja {
                 lp.clone(),
                 80,
                 1e-8,
-                "clapm",
                 "dd_taylor",
                 false,
                 Box::new(leja_ellipse_adapter),
@@ -2948,7 +2826,6 @@ mod test_matexp_leja {
             lp,
             80,
             1e-8,
-            "clapm",
             "dd_taylor",
             false,
             Box::new(leja_ellipse_adapter),
@@ -3005,7 +2882,6 @@ mod test_matexp_leja {
             lp,
             280,
             1e-15,
-            "clapm",
             "dd_phi",
             krylov_reuse,
             Box::new(leja_ellipse_adapter),
@@ -3154,7 +3030,6 @@ mod test_matexp_leja {
             lp,
             max_order,
             leja_tol,
-            "clapm",
             "dd_taylor",
             krylov_reuse,
             Box::new(leja_ellipse_adapter),

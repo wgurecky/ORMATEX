@@ -258,16 +258,18 @@ where
 ///   `tol_lin` is accepted when `tol_lin_rel` is absent.
 /// * `tol_nlin` - absolute Newton residual tolerance (1e-8)
 /// * `tol_fdt` - exponential methods, nonautonomous correction threshold (1e-8)
-/// * `phi_method` - exponential methods, evaluator: `krylov`, `leja` or `taylor` (`krylov`)
+/// * `phi_method` - exponential methods, evaluator: `krylov`,
+///   `leja` or `taylor`. Default: `krylov`.
 /// * `tol` - evaluator tolerance (1e-8)
 /// * `m` - Krylov initial dimension or Leja/Taylor polynomial degree (`max_krylov_dim`)
 /// * `max_krylov_dim` - maximum Krylov dimension (100)
 /// * `iom` - incomplete orthogonalization depth, at least 1 (2)
-/// * `expmv_method` - Krylov dense method: `pade`, `cram`, `cram_16`, `parabolic` (`pade`)
-/// * `dd_method` - Leja/Taylor divided differences: `dd_phi` or `dd_taylor` (`dd_taylor`)
-/// * `krylov_reuse` - Leja/Taylor, re-use Krylov information (False)
+/// * `expmv_method` - Method used for the dense matrix exponential: `taylorb` (banded Taylor, default),
+///   `taylor`, `pade`, `cram`, `cram_16`, or `parabolic`
+/// * `dd_method` - Leja divided differences: `dd_phi` or `dd_taylor` (`dd_taylor`)
+/// * `krylov_reuse` - Leja, re-use Krylov information (False)
 /// * `max_substeps` - Krylov/Leja, number of equal substeps, 0 for none (0)
-/// * `leja_a`, `leja_b`, `leja_c` - Leja/Taylor spectrum bounds (-1.0, 0.0, 1.0)
+/// * `leja_a`, `leja_b`, `leja_c` - Leja spectrum bounds (-1.0, 0.0, 1.0)
 /// * `spec_method` - Leja spectrum: `arnoldi` (default), `rayleigh_ritz` or `none` (static)
 /// * `spec_tol`, `spec_rtol` - absolute and relative tolerances on changes
 ///   in the Leja spectrum probe action since the last fit (1e-8, 1e-3)
@@ -330,9 +332,9 @@ fn integrate_wrapper_rs<'py>(
     let spec_iter: usize =
         get_val_or_default(py, &kd_hash, String::from("spec_iter"), 20);
     let spec_method: String =
-        get_val_or_default(py,&kd_hash,String::from("spec_method"),String::from("arnoldi"));
+        get_val_or_default(py, &kd_hash, String::from("spec_method"),String::from("arnoldi"));
     let safety_factor: f64 =
-        get_val_or_default(py,&kd_hash,String::from("spec_saftey_factor"),1.05);
+        get_val_or_default(py, &kd_hash, String::from("spec_saftey_factor"),1.05);
     let osteps: usize =
         get_val_or_default(py, &kd_hash, String::from("osteps"), 1);
     if osteps == 0 {
@@ -427,18 +429,12 @@ fn integrate_wrapper_rs<'py>(
                         .with_krylov_reuse(krylov_reuse),
                 )
             }
-            "taylor" => {
-                let dd_method = LejaDdMethod::from_str(&dd_method)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                ExponentialEvaluator::Taylor(
-                    TaylorOptions::default()
-                        .with_m(m)
-                        .with_tol(tol)
-                        .with_dd_method(dd_method)
-                        .with_krylov_reuse(krylov_reuse)
-                        .with_bounds(leja_a, leja_b, leja_c),
-                )
-            }
+            "taylor" => ExponentialEvaluator::Taylor(
+                TaylorOptions::default()
+                    .with_m(m)
+                    .with_tol(tol)
+                    .with_max_substeps(max_substeps)
+                ),
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported phi evaluation method: {phi_method}"

@@ -27,7 +27,7 @@ fn leja(reuse: bool, substeps: usize) -> PhiEvalLeja {
     let adapter = LejaEllipseAdapterArnoldiIOM::new(-2.0, 0.0, 1.0, 1e-8, 8, 8, 1.1);
     let mut eval = PhiEvalLeja::new(
         LejaPoints::new_from_lib("leja_circle").slice(0, 180),
-        160, 1e-13, "clapm", "dd_taylor", reuse, Box::new(adapter),
+        160, 1e-13, "dd_taylor", reuse, Box::new(adapter),
     );
     eval.set_max_substeps(substeps);
     eval
@@ -262,7 +262,7 @@ fn leja_dd_phi_reuses_fractional_substep_prefix() {
     let ext = DynRefExtendedLinOp::new(dt, &a, &vb, &ks);
     let adapter = LejaEllipseAdapterArnoldiIOM::new(-2.0, 0.0, 1.0, 1e-8, 8, 8, 1.1);
     let mut eval = PhiEvalLeja::new(
-        LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "clapm", "dd_phi",
+        LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "dd_phi",
         true, Box::new(adapter),
     );
     eval.set_max_substeps(3);
@@ -332,21 +332,30 @@ fn leja_handles_short_polynomials_and_manual_zero_prefixes() {
 
     for points in ["leja_real", "leja_circle"] {
         let mut eval = PhiEvalLeja::new(
-            LejaPoints::new_from_lib(points).slice(0, 100), 80, 1e-13, "clapm", "dd_taylor",
+            LejaPoints::new_from_lib(points).slice(0, 100), 80, 1e-13, "dd_taylor",
             false, Box::new(LejaEllipseAdapterStatic::new(-2.0, 0.0, 1.0)),
         );
         eval.update_leja(-2.0, 0.0, 1.0, 3);
         let actual = eval.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
         assert!((actual - expected.as_ref()).norm_max() < 1e-8, "points={points}");
     }
+}
 
+#[test]
+#[should_panic(expected = "Degenerate Leja ellipse")]
+fn leja_rejects_degenerate_ellipse_for_nonzero_tau() {
+    let a = faer::mat![[-1.0]];
+    let v = faer::mat![[2.0]];
+    let vb = [v.as_ref()];
+    let ks = [0];
+    let ext = DynRefExtendedLinOp::new(1.0, &a, &vb, &ks);
     let mut degenerate = PhiEvalLeja::new(
-        LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "clapm", "dd_taylor",
+        LejaPoints::new_from_lib("leja_circle").slice(0, 100), 80, 1e-13, "dd_taylor",
         false, Box::new(LejaEllipseAdapterStatic::new(-1.0, -1.0, 0.0)),
     );
     degenerate.set_max_substeps(3);
-    let actual = degenerate.apply_phi_k_v(&ext, tau, &vb, &ks, Par::Seq);
-    assert!((actual - expected).norm_max() < 1e-8);
+    assert_eq!(degenerate.apply_phi_k_v(&ext, 0.0, &vb, &ks, Par::Seq)[(0, 0)], 2.0);
+    degenerate.apply_phi_k_v(&ext, 0.6, &vb, &ks, Par::Seq);
 }
 
 #[test]
