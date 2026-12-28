@@ -144,7 +144,7 @@ impl<'a> NewtonSolver<'a> {
         self.linear_solver = solver;
     }
 
-    /// Replace the current backend's provider without changing the backend.
+    /// Replace the current backend's preconditioner provider.
     pub fn set_precond(
         &mut self,
         provider: Option<Box<dyn PreconditionerProvider + 'a>>,

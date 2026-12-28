@@ -57,7 +57,7 @@ pub struct PhikvStatus {
 ///
 /// The scalar type `T` defaults to `f64`. The time step `dt` is `f64`.
 pub trait DensePhikvEvaluator<T: ComplexField = f64> {
-    /// Evaluates the phi-function vector product $\varphi_k(dt \thinspace A) v_0$.
+    /// Evaluates the phi-function vector product $\varphi_k(\Delta t \thinspace A) v_0$.
     ///
     /// # Arguments
     ///
@@ -69,10 +69,10 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     ///
     /// # Returns
     ///
-    /// The product $\varphi_k(dt \thinspace A) v_0$, same size as `v0`.
+    /// The product $\varphi_k(\Delta t \thinspace A) v_0$, same size as `v0`.
     fn apply_phi_k(&self, a: MatRef<T>, dt: f64, v0: MatRef<T>, k: usize, par: Par) -> Mat<T>;
 
-    /// Evaluates the phi-function vector product $\varphi_k(dt \thinspace A) e_1$
+    /// Evaluates the phi-function vector product $\varphi_k(\Delta t \thinspace A) e_1$
     /// where $e_1$ is the unit vector.
     ///
     /// # Arguments
@@ -84,7 +84,7 @@ pub trait DensePhikvEvaluator<T: ComplexField = f64> {
     ///
     /// # Returns
     ///
-    /// The product $\varphi_k(dt \thinspace A) e_1$
+    /// The product $\varphi_k(\Delta t \thinspace A) e_1$
     fn apply_phi_k_e1(&self, a: MatRef<T>, dt: f64, k: usize, par: Par) -> Mat<T> {
         let mut unit_vec: Mat<T> = faer::Mat::zeros(a.nrows(), 1);
         unit_vec[(0, 0)] = T::one_impl();

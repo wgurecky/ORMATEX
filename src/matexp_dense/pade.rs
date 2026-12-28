@@ -452,11 +452,9 @@ fn pade13<T: ComplexField>(
 /// As implemented, the recurrence is
 ///
 /// $$ \varphi_0(z) = e^z, \qquad
-///    \varphi_k(z) = \frac{\varphi_{k-1}(z) - 1/k!}{z} $$
+///    \varphi_k(z) = \frac{\varphi_{k-1}(z) - 1/(k-1)!}{z} $$
 ///
-/// Note that the correct phi-function recurrence subtracts $1/(k-1)!$ rather
-/// than $1/k!$, so this routine agrees with $\varphi_k(z)$ only for $k \le 1$.
-/// The recurrence is also numerically unstable for small $|z|$.
+/// The recurrence is numerically unstable for small $|z|$.
 ///
 /// # Arguments
 ///
@@ -472,7 +470,7 @@ pub fn phi_scaler<T: ComplexFloat>(z: T, k: usize) -> T {
         return phi_z;
     }
     for i in 1..=k {
-        phi_z = (phi_z - T::from(1.0 / factorial::factorial(i as u64)).unwrap()) / z;
+        phi_z = (phi_z - T::from(1.0 / factorial::factorial((i - 1) as u64)).unwrap()) / z;
     }
     phi_z
 }
